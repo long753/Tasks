@@ -5,24 +5,9 @@ __pycache__/
 .env
 
 # run outputs
-/models/
-/datasets/
-/outputs/
-
-# removed legacy documentation directory
-/docs/
+models/
+datasets/
+outputs/
 
 # Agents and their logs
-# AGENTS.md
-# CHANGELOG.md
-
-# local environment dumps
-environment*.json
-requirements_frozen*.txt
-
-# per-user cluster settings for scripts/slurm/launch.py
-scripts/slurm/local.yaml
-
-# kept locally, out of the release: the v2 DROID family (6-frame, stride 2) and its 3/4-level planners
-configs/train/dev/
-configs/eval/dev/
+.codex/

@@ -17,7 +17,6 @@ import hdf5plugin
 import numpy as np
 import torch
 from loguru import logger as logging
-from rich import print
 from tqdm import tqdm
 
 from stable_worldmodel.data.utils import get_cache_dir

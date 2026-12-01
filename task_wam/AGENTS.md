@@ -1,23 +1,21 @@
-# AGENT GUILDLINE
+# AGENT GUIDELINES
 
-## 基础说明
-1. 不需要大量防御性代码，尽可能保证代码的简要性、可读性、易维护性
-2. 未经过我的允许不可以修改 AGENTS.md 和 README.md
-3. 未经过我的允许不可以撰写、修改或提交 git 记录
-4. 将重要的修改信息记录在 CHANGELOG.md 文件中，以供后续查看，但该文件也需要保持尽可能的简洁
+## General
+1. Avoid excessive defensive coding; keep the code as concise, readable, and maintainable as possible.
+2. Do not modify `AGENTS.md` or `README.md` without my explicit permission.
+3. Do not create, modify, or commit git history without my explicit permission.
+4. Record significant changes in `CHANGELOG.md` for future reference, while keeping the file as concise as possible.
+5. If you want to download packages in local computer, please use `proxy_on` to enable proxy, which can significantly increase download speeds.
 
+## Server Instructions
+- **Connection:** `ssh zju3090`
+- **Docker Environment:** Run `chenlong` on the server to enter the corresponding Docker container.
+- **Project Path:** Project code is located in the corresponding subdirectory under `/data/hdd6t/chenlong/home`.
 
-## 服务器说明
-- 服务器连接指令：`ssh zju3090`
-- 在服务器中输入指令 `chenlong` 进入对应的 docker 环境
-- 项目代码在 /data/hdd6t/chenlong/home 的对应文件夹中
+**Prohibited Actions:**
+1. Do not stop running processes on the server without authorization.
+2. Do not modify any code or files outside `/data/hdd6t/chenlong/home` without my permission.
+3. Do not upload local private keys or other sensitive information to the server.
 
-禁止事项： 
-1. 擅自停止服务器上正在运行的程序
-2. 未经过我的允许修改 `/data/hdd6t/chenlong/home` 外的程序
-3. 将我的本地密钥等私密信息上传至服务器上面
-
-
-## 项目说明
-1. 环境管理使用 `uv` 不使用 conda
-
+## Project Instructions
+1. Use `uv` for environment management instead of `conda`.

@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-01：深度精简 `uv` 依赖并拆分 Action Expert
+
+- 在 `src/jepa_wam/model.py` 中以纯 PyTorch `ViT` 替换 `transformers.ViTModel`（保留完全一致的参数键名与 `LayerNorm(eps=1e-12)`，兼容现有 `fourroom_lewm_vit.pt` 与 `last.pt`），并在 `src/stable_worldmodel/world.py` 移除 `rich` 导入。
+- 从 `pyproject.toml` 移除 `torchvision`、`transformers`、`imageio[ffmpeg]`、`rich` 及 `dev` 组（`ruff`、`ty`），并更新 `uv.lock`（第三方包由 68 个降至 37 个）。
+- 将 Action Expert 从 `src/jepa_wam/model.py` 拆分至独立模块 `src/model/action_expert.py`（提供 `ActionExpert.forward/loss/sample`，权重键名与原 `last.pt` 完全兼容），并在 `pyproject.toml` 注册 `model` 包。
+
 ## 2026-11-21：迁入单层 WAM 基线
 
 - 从 `task_jepa` 迁入 `src/jepa_wam`、FourRoom 仿真依赖和训练、批量评估、单任务录像入口，保留模型、训练目标与评估协议。
