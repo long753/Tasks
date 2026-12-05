@@ -13,7 +13,7 @@ from typing import Any, Protocol, Self, cast
 import numpy as np
 from PIL import Image, ImageDraw
 
-from jepa_wam.policy import WAMPolicy
+from policy import WAMPolicy
 from stable_worldmodel import World
 from stable_worldmodel.fourroom_eval import fixed_task_payload
 
@@ -41,12 +41,14 @@ def evaluate_task(
     video: ExecutionVideo | None = None,
 ) -> TaskResult:
     payload = fixed_task_payload(tasks, task_index)
-    episode_index = payload['episodes_idx'][0]
+    episode_index = payload["episodes_idx"][0]
     policy_seed = seed + task_index
     policy.generator.manual_seed(policy_seed)
     start = perf_counter()
     metrics = world.evaluate_from_dataset(
-        None, None, None,
+        None,
+        None,
+        None,
         goal_offset_steps=int(tasks["goal_offset_steps"]),
         eval_budget=budget,
         callables=callables,
@@ -56,8 +58,13 @@ def evaluate_task(
     elapsed = perf_counter() - start
     steps = float(metrics["steps_to_success"][0])
     return TaskResult(
-        task_index, episode_index, int(metrics["seeds"][0]), policy_seed,
-        bool(metrics["episode_successes"][0]), int(steps) if math.isfinite(steps) else None, elapsed,
+        task_index,
+        episode_index,
+        int(metrics["seeds"][0]),
+        policy_seed,
+        bool(metrics["episode_successes"][0]),
+        int(steps) if math.isfinite(steps) else None,
+        elapsed,
     )
 
 

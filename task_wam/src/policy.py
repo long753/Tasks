@@ -5,9 +5,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from jepa_wam.model import WAM
 from torch import Tensor
 
-from jepa_wam.model import WAM
 from stable_worldmodel.policy import BasePolicy
 
 

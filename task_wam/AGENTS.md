@@ -10,7 +10,7 @@
 ## Server Instructions
 - **Connection:** `ssh zju3090`
 - **Docker Environment:** Run `chenlong` on the server to enter the corresponding Docker container.
-- **Project Path:** Project code is located in the corresponding subdirectory under `/data/hdd6t/chenlong/home`.
+- **Project Path:** Project code is located in the corresponding subdirectory under `/data/hdd6t/chenlong/home/task_wam`.
 
 **Prohibited Actions:**
 1. Do not stop running processes on the server without authorization.
