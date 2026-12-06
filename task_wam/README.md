@@ -18,3 +18,14 @@
 - `libero_pro2.0_train`: 原始 LIBERO-Pro2.0-Train 数据集，后面需要转换成 LeRobot Datasets 3.0 版本
 
 ## 模型架构
+整个算法由如下几个模块构成：
+
+**编码器：**
+1. Image Encoder: 用于编码两个相机的信息，使用 ViT-Tiny 架构
+2. Text Encoder: 用于编码任务，
+3. State Encoder: 用于编码机器人关节状态，使用双层 MLP
+4. Target Encoder: 用于编码 H 步后的两个相机的信息，使用 ViT-Tiny 架构
+
+**模型：**
+1. World Model:
+2. Action Expert:
