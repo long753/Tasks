@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-07：切换到 LIBERO
+
+- 移除 FourRoom 代码；`scripts/train.py` 直接读取本地 LeRobot v3 轨迹，只支持双 FM 联合训练。
+- 双 FM 训练始终使用真实未来图像特征作为动作条件；闭环评估只使用模型生成的未来特征。
+- 训练终端显示总步数、步速和预计剩余时间，续训时从检查点步数继续显示。
+- 训练与验证指标同步写入 TensorBoard，事件文件保存在每个训练输出目录的 `tensorboard/` 下。
+- LIBERO 评估和演示回放的录像并排显示第三人称和腕部视角。
+- 训练可通过 `--task-index` 一次筛选多个任务，在同一个模型中联合训练。
+- 训练完成后在输出目录保存 `loss_curves.png`，分别展示训练损失和两条分支的验证误差。
+- `scripts/train_suites.sh` 顺序训练 LIBERO 的四个套件，并从各输出目录已有的 `last.pt` 续训。
+
 ## 2026-12-01：深度精简 `uv` 依赖并拆分 Action Expert
 
 - 在 `src/jepa_wam/model.py` 中以纯 PyTorch `ViT` 替换 `transformers.ViTModel`（保留完全一致的参数键名与 `LayerNorm(eps=1e-12)`，兼容现有 `fourroom_lewm_vit.pt` 与 `last.pt`），并在 `src/stable_worldmodel/world.py` 移除 `rich` 导入。

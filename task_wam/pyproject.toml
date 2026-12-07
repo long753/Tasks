@@ -7,29 +7,42 @@ requires-python = ">=3.11,<3.12"
 license = "MIT"
 dependencies = [
     "torch==2.7.1",
-    "numpy>=2,<3",
-    "gymnasium==1.2.3",
-    "h5py>=3.12,<4",
-    "hdf5plugin>=5,<8",
-    "omegaconf>=2.3,<2.4",
-    "pillow>=10",
-    "loguru>=0.7,<1",
+    "torchvision==0.22.1",
+    "av>=15,<16",
+    "pandas>=2.2,<4",
+    "pyarrow>=21,<27",
+    "transformers>=4.57.1,<5",
+    "pyyaml>=6,<7",
     "tqdm>=4.66,<5",
+    "tensorboard>=2.17,<3",
+    "matplotlib>=3.8,<4",
 ]
+
+[project.optional-dependencies]
+sim = ["lerobot[libero]==0.4.4", "imageio[ffmpeg]>=2.34,<3"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.6",
+    "ty>=1.2.0",
+]
+test = ["pytest>=8,<10"]
 
 [build-system]
 requires = ["uv_build>=0.10,<0.11"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["jepa_wam", "model", "stable_worldmodel"]
+module-name = "task_wam"
 module-root = "src"
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+constraint-dependencies = ["torchcodec==0.5.0"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -50,9 +63,3 @@ extend-select = ["I", "UP"]
 root = ["./src"]
 extra-paths = ["./scripts"]
 python-version = "3.11"
-
-[[tool.ty.overrides]]
-include = ["src", "scripts"]
-
-[tool.ty.overrides.rules]
-incompatible-mutable-override = "ignore"

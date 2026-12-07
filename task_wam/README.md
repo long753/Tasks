@@ -17,15 +17,30 @@
 - `libero_pro2.0_eval`: 原始 LIBERO-Pro2.0-Eval 数据集
 - `libero_pro2.0_train`: 原始 LIBERO-Pro2.0-Train 数据集，后面需要转换成 LeRobot Datasets 3.0 版本
 
-## 模型架构
-整个算法由如下几个模块构成：
 
-**编码器：**
-1. Image Encoder: 用于编码两个相机的信息，使用 ViT-Tiny 架构
-2. Text Encoder: 用于编码任务，
-3. State Encoder: 用于编码机器人关节状态，使用双层 MLP
-4. Target Encoder: 用于编码 H 步后的两个相机的信息，使用 ViT-Tiny 架构
+## 模型训练
+训练指令：
+```bash
+uv run --locked scripts/train.py \
+    --task-index 30 31 32 33 34 35 36 37 38 39 \
+    --steps 20000 \
+    --batch-size 4 \
+    --workers 2 \
+    --output outputs/train_spatial_s20000_b4
+```
 
-**模型：**
-1. World Model:
-2. Action Expert:
+libero 任务说明：
+- libero-long: 0-9
+- libero-goal: 10-19
+- libero-object:20-29
+- libero-spatial:30-39
+
+
+## 模型测试
+测试指令：
+```bash
+uv run --locked --extra sim scripts/eval.py \
+  --checkpoint models/wam_test/b4_1.pt \
+  --suite libero_spatial --task-id 1 --episodes 5 \
+  --video-dir outputs/wam_test/eval_smoke_b4_1
+```

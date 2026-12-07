@@ -1,0 +1,109 @@
+"""Task-conditioned latent world and action flows for LIBERO."""
+
+import torch
+from torch import Tensor, nn
+
+from .flow import ConditionalFlow
+from .representation import GRID_SIZE
+
+_IMAGE_SHAPE = (2, GRID_SIZE**2)
+
+
+class _VisualFlow(ConditionalFlow):
+    def __init__(
+        self,
+        tokens: int,
+        channels: int,
+        vision_dim: int,
+        text_dim: int,
+        width: int,
+        depth: int,
+        *,
+        uses_subgoal: bool = False,
+    ):
+        super().__init__(tokens, channels, width, depth)
+        self.image_input = nn.Linear(vision_dim, width)
+        self.text_input = nn.Linear(text_dim, width)
+        self.image_position = nn.Parameter(torch.randn(*_IMAGE_SHAPE, width) * 0.02)
+        self.image_role = nn.Parameter(torch.randn(2, width) * 0.02) if uses_subgoal else None
+        self.state_text_position = nn.Parameter(torch.randn(2, width) * 0.02)
+        self.context_norm = nn.LayerNorm(width)
+
+    def _image_tokens(self, images: Tensor, role: int) -> Tensor:
+        tokens = self.image_input(images)
+        tokens = tokens + self.image_position.to(tokens.dtype)
+        if self.image_role is not None:
+            tokens = tokens + self.image_role[role].to(tokens.dtype)
+        return tokens.flatten(1, 2)
+
+    def condition(self, images: Tensor, proprio: Tensor, text: Tensor, subgoal: Tensor | None = None) -> Tensor:
+        text = self.text_input(text)
+        state_text = torch.stack((proprio, text), dim=1) + self.state_text_position.to(text.dtype)
+        tokens = [self._image_tokens(images, 0), state_text]
+        if subgoal is not None:
+            tokens.append(self._image_tokens(subgoal, 1))
+        return self.context_norm(torch.cat(tokens, dim=1))
+
+
+class WAM(nn.Module):
+    def __init__(
+        self,
+        mode: str,
+        vision_dim: int,
+        text_dim: int,
+        horizon: int,
+        width: int,
+        world_depth: int,
+        action_depth: int,
+    ):
+        super().__init__()
+        if mode not in ("wam", "action_only"):
+            raise ValueError(f"Unknown model mode: {mode!r}")
+        self.proprio = nn.Sequential(nn.Linear(8, width), nn.SiLU(), nn.Linear(width, width))
+        self.world = (
+            _VisualFlow(_IMAGE_SHAPE[0] * _IMAGE_SHAPE[1], vision_dim, vision_dim, text_dim, width, world_depth)
+            if mode == "wam"
+            else None
+        )
+        self.action = _VisualFlow(horizon, 7, vision_dim, text_dim, width, action_depth, uses_subgoal=mode == "wam")
+
+    def loss(
+        self, images: Tensor, state: Tensor, text: Tensor, actions: Tensor, future: Tensor | None = None
+    ) -> dict[str, Tensor]:
+        proprio = self.proprio(state)
+        losses = {}
+        if self.world is not None:
+            if future is None:
+                raise ValueError("WAM training requires ground-truth future images")
+            future = future.detach()
+            losses["world"] = self.world.loss(future.flatten(1, 2), self.world.condition(images, proprio, text))
+        else:
+            future = None
+        losses["action"] = self.action.loss(actions, self.action.condition(images, proprio, text, future))
+        return losses
+
+    def _sample_future(self, images: Tensor, proprio: Tensor, text: Tensor, steps: int) -> Tensor:
+        if self.world is None:
+            raise ValueError("Action-only mode has no world model")
+        future = self.world.sample(self.world.condition(images, proprio, text), steps)
+        return future.unflatten(1, _IMAGE_SHAPE)
+
+    @torch.no_grad()
+    def sample_future(self, images: Tensor, state: Tensor, text: Tensor, steps: int = 8) -> Tensor:
+        return self._sample_future(images, self.proprio(state), text, steps)
+
+    @torch.no_grad()
+    def sample_actions(
+        self, images: Tensor, state: Tensor, text: Tensor, subgoal: Tensor | None = None, steps: int = 8
+    ) -> Tensor:
+        if self.world is not None and subgoal is None:
+            raise ValueError("WAM action sampling requires a subgoal; use plan to predict one")
+        if self.world is None and subgoal is not None:
+            raise ValueError("Action-only mode does not use a subgoal")
+        return self.action.sample(self.action.condition(images, self.proprio(state), text, subgoal), steps)
+
+    @torch.no_grad()
+    def plan(self, images: Tensor, state: Tensor, text: Tensor, steps: int = 8) -> Tensor:
+        proprio = self.proprio(state)
+        subgoal = self._sample_future(images, proprio, text, steps) if self.world is not None else None
+        return self.action.sample(self.action.condition(images, proprio, text, subgoal), steps)

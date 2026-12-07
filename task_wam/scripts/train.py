@@ -1,220 +1,286 @@
-"""Train a task-conditioned WAM on FourRoom HDF5 trajectories."""
+"""Jointly train the world model and action expert on local LIBERO demonstrations."""
 
 import argparse
-import csv
 import json
-import math
-import os
-from contextlib import ExitStack
 from itertools import islice
+from pathlib import Path
+from typing import TypedDict
 
 import torch
-import torch.distributed as dist
-from torch import Tensor
-from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
+import torch.nn.functional as F
+import yaml
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler
+from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-from jepa_wam.data import GoalClips
-from jepa_wam.model import WAM
-from stable_worldmodel.paths import add_storage_arguments, resolve_path, resolve_run_name
+from task_wam.data import make_datasets
+from task_wam.model import WAM
+from task_wam.policy import normalize_actions, normalize_state
+from task_wam.representation import Representations
 
 
-def parse_args() -> argparse.Namespace:
+class _ModelConfig(TypedDict):
+    mode: str
+    vision_dim: int
+    text_dim: int
+    horizon: int
+    width: int
+    world_depth: int
+    action_depth: int
+
+
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_storage_arguments(parser)
-    parser.add_argument("--encoder-weights", required=True, help="LeWM ViT state_dict, not a full model object")
-    parser.add_argument("--run-name")
-    parser.add_argument("--train-dataset", default="fourroom_tp35_d1", help="HDF5 name without .h5")
-    parser.add_argument("--val-dataset", default="fourroom_tp35_d1_val", help="HDF5 name without .h5")
-    parser.add_argument("--horizon", type=int, default=5, help="Short action chunk in raw environment steps")
-    parser.add_argument("--goal-max", type=int, default=75, help="Farthest relabeled goal in raw environment steps")
-    parser.add_argument("--image-only", action="store_true")
-    parser.add_argument(
-        "--teacher-fraction", type=float, default=0.7, help="Fraction of optimizer steps with EMA subgoals"
-    )
-    parser.add_argument("--ema-decay", type=float, default=0.99)
-    parser.add_argument("--action-weight", type=float, default=1.0)
-    parser.add_argument("--sigreg-weight", type=float, default=0.05)
-    parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--batch-size", type=int, default=32, help="Batch size per process (per GPU)")
-    parser.add_argument("--workers", type=int, default=0)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-steps", type=int, help="Cap total updates for a smoke test")
-    parser.add_argument("--val-batches", type=int, help="Cap validation batches per epoch for a smoke test")
-    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--config", type=Path, default=Path("config/train.yaml"))
+    parser.add_argument("--task-index", type=int, nargs="+", help="Select dataset task indices (default: all tasks)")
+    parser.add_argument("--vision-model", help="Hugging Face ID or local pretrained checkpoint directory")
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--device")
+    parser.add_argument("--output")
+    for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps"):
+        parser.add_argument(f"--{name}", type=int)
     args = parser.parse_args()
-    if not 0 <= args.teacher_fraction <= 1 or not 0 <= args.ema_decay < 1:
-        parser.error("Expected teacher fraction in [0, 1] and EMA decay in [0, 1)")
-    if not 1 <= args.horizon <= args.goal_max:
-        parser.error("Expected 1 <= horizon <= goal-max")
-    for name in ("epochs", "batch_size", "log_every", "max_steps", "val_batches"):
-        value = getattr(args, name)
-        if value is not None and value < 1:
-            parser.error(f"--{name.replace('_', '-')} must be positive")
-    return args
+    config = yaml.safe_load(args.config.read_text())
+    for name in ("device", "output", "steps", "batch_size", "workers", "val_batches", "ode_steps"):
+        if (value := getattr(args, name)) is not None:
+            config["training"][name] = value
+    if args.vision_model is not None:
+        config["encoders"]["vision_model"] = args.vision_model
+    options = config["training"]
+    for name in ("steps", "batch_size", "val_batches", "ode_steps", "log_every", "val_every"):
+        if options[name] < 1:
+            parser.error(f"{name} must be positive")
+    if options["workers"] < 0 or config["model"]["horizon"] < 1:
+        parser.error("workers must be nonnegative and horizon must be positive")
+    return args, config
 
 
-def main() -> None:
-    args = parse_args()
-    device = torch.device(args.device)
-    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
-        if device.type == "cuda":
-            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-            torch.cuda.set_device(device)
-        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
-    try:
-        train_wam(args, device)
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+def batches(dataset, options, device, seed, *, cursor=0):
+    generator = torch.Generator().manual_seed(seed)
+    sampler = BatchSampler(RandomSampler(dataset, generator=generator), options["batch_size"], drop_last=False)
+    return DataLoader(
+        dataset,
+        batch_sampler=islice(sampler, cursor, None),
+        num_workers=options["workers"],
+        pin_memory=device.type == "cuda",
+        generator=torch.Generator().manual_seed(seed),
+    ), len(sampler)
 
 
-def train_wam(args: argparse.Namespace, device: torch.device) -> None:
-    distributed = dist.is_initialized()
-    rank = dist.get_rank() if distributed else 0
-    world_size = dist.get_world_size() if distributed else 1
-    torch.manual_seed(args.seed)
-    use_bf16 = device.type == "cuda"
-    root = resolve_path(args.datasets)
-    train_data = GoalClips(
-        root / f"{args.train_dataset}.h5", args.horizon, args.goal_max, use_proprio=not args.image_only, training=True
+def encode(batch, encoders, stats, device):
+    images = encoders.images(batch["images"].to(device, non_blocking=True))
+    state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
+    text = encoders.text(batch["task"])
+    actions = normalize_actions(batch["actions"].to(device, non_blocking=True), stats)
+    future = encoders.images(batch["future_images"].to(device, non_blocking=True))
+    return images, state, text, actions, future
+
+
+@torch.no_grad()
+def validate(model, encoders, dataset, stats, device, options, seed):
+    model.eval()
+    steps = options["ode_steps"]
+    devices = [device] if device.type == "cuda" else []
+    loader, _ = batches(dataset, options, device, seed)
+    sums, counts = {}, {}
+    with torch.random.fork_rng(devices), torch.autocast(device.type, torch.bfloat16, enabled=bool(devices)):
+        torch.random.default_generator.manual_seed(seed)
+        if devices:
+            with torch.cuda.device(device):
+                torch.cuda.manual_seed(seed)
+        for batch in islice(loader, options["val_batches"]):
+            images, state, text, actions, future = encode(batch, encoders, stats, device)
+            prediction = model.sample_future(images, state, text, steps)
+            values = {
+                "world_sample_mse": F.mse_loss(prediction.float(), future.float()),
+                "copy_current_mse": F.mse_loss(images.float(), future.float()),
+            }
+            if len(actions) > 1:
+                with torch.random.fork_rng(devices):
+                    shuffled = model.sample_actions(images, state, text, future.roll(1, dims=0), steps)
+                values["shuffled_goal_action_mse"] = F.mse_loss(shuffled.float(), actions)
+            sampled = model.sample_actions(images, state, text, future, steps)
+            values["teacher_goal_action_mse"] = F.mse_loss(sampled.float(), actions)
+            for name, value in values.items():
+                count = len(actions)
+                sums[name] = sums.get(name, 0.0) + value.item() * count
+                counts[name] = counts.get(name, 0) + count
+    return {name: total / counts[name] for name, total in sums.items()}
+
+
+def _save_loss_curves(metrics_path: Path) -> None:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    history: dict[str, dict[int, dict[str, float]]] = {"train": {}, "val": {}}
+    with metrics_path.open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            phase, step = row.pop("phase"), row.pop("step")
+            history[phase][step] = row
+    ordered = {phase: sorted(rows.items()) for phase, rows in history.items()}
+    panels = (
+        ("train", "Training FM loss", {"loss": "Total", "world": "World Model", "action": "Action Expert"}),
+        (
+            "val",
+            "World Model validation",
+            {"world_sample_mse": "Sampled future", "copy_current_mse": "Copy current"},
+        ),
+        (
+            "val",
+            "Action Expert validation",
+            {"teacher_goal_action_mse": "True future goal", "shuffled_goal_action_mse": "Shuffled goal"},
+        ),
     )
-    val_data = GoalClips(
-        root / f"{args.val_dataset}.h5", args.horizon, args.goal_max, use_proprio=not args.image_only, training=False
-    )
-    train_sampler = DistributedSampler(train_data, seed=args.seed, drop_last=True) if distributed else None
-    val_sampler = DistributedSampler(val_data, shuffle=False) if distributed else None
-    train = DataLoader(
-        train_data,
-        batch_size=args.batch_size,
-        num_workers=args.workers,
-        sampler=train_sampler,
-        shuffle=train_sampler is None,
-        drop_last=True,
-        pin_memory=use_bf16,
-    )
-    val = DataLoader(
-        val_data, batch_size=args.batch_size, num_workers=args.workers, sampler=val_sampler, pin_memory=use_bf16
-    )
-    total_steps = len(train) * args.epochs
-    if args.max_steps is not None:
-        total_steps = min(total_steps, args.max_steps)
-    if total_steps == 0 or len(val) == 0:
-        raise ValueError("Training needs a full batch and validation needs at least one clip")
-    teacher_steps = math.ceil(total_steps * args.teacher_fraction)
+    figure = Figure(figsize=(9, 8), layout="constrained")
+    FigureCanvasAgg(figure)
+    axes = figure.subplots(len(panels), sharex=True, squeeze=False)[:, 0]
+    for axis, (phase, title, labels) in zip(axes, panels, strict=True):
+        for name, label in labels.items():
+            points = [(step, row[name]) for step, row in ordered[phase] if name in row]
+            if points:
+                axis.plot(*zip(*points, strict=True), ".-", label=label, markersize=3, linewidth=1.2)
+        axis.set(title=title, ylabel="Loss" if phase == "train" else "MSE")
+        axis.grid(alpha=0.25)
+        if axis.lines:
+            axis.legend()
+    axes[-1].set_xlabel("Optimizer step")
+    figure.savefig(metrics_path.with_name("loss_curves.png"), dpi=150)
 
-    model_config = {"horizon": args.horizon, "action_dim": train_data.action_dim, "state_dim": train_data.state_dim}
-    model = WAM(**model_config)
-    weights = torch.load(resolve_path(args.encoder_weights), map_location="cpu", weights_only=True)
-    model.initialize_encoder(weights, train_data.proprio_stats() if train_data.state_dim else None)
-    model.to(device)
-    training_model = (
-        DistributedDataParallel(model, device_ids=[device.index] if use_bf16 else None, broadcast_buffers=False)
-        if distributed
-        else model
+
+def main():
+    args, config = parse_args()
+    options = config["training"]
+    model_options = config["model"]
+    encoder_config = config["encoders"]
+    output = Path(options["output"])
+    path = output / "last.pt"
+    if path.exists() and args.resume is None:
+        raise SystemExit(f"{path} already exists; set --output or --resume.")
+    device = torch.device(options["device"])
+    seed = config["seed"]
+    torch.manual_seed(seed)
+
+    # 按轨迹划分训练集和验证集；每个训练窗口都包含真实未来帧。
+    train, val, stats = make_datasets(
+        config["dataset"],
+        model_options["horizon"],
+        seed,
+        config["val_fraction"],
+        task_indices=args.task_index,
     )
-    # Start both encoders identically but draw distinct clips and Flow Matching noise on each rank.
-    torch.manual_seed(args.seed + rank)
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+    if not len(val):
+        raise SystemExit("No held-out windows; reserve at least one validation episode.")
+    split = {"train": list(train.episode_ids), "val": list(val.episode_ids)}
 
-    run_names = [resolve_run_name(args.run_name, prefix="fourroom_wam") if rank == 0 else ""]
-    if distributed:
-        dist.broadcast_object_list(run_names, src=0)
-    run_name = run_names[0]
-    model_dir = resolve_path(args.models) / run_name
-    output_dir = resolve_path(args.outputs) / run_name
-    if rank == 0:
-        model_dir.mkdir(parents=True, exist_ok=False)
-        output_dir.mkdir(parents=True, exist_ok=False)
-        config = {
-            **vars(args),
-            "run_name": run_name,
-            "total_steps": total_steps,
-            "teacher_steps": teacher_steps,
-            "world_size": world_size,
-            "global_batch_size": args.batch_size * world_size,
-        }
-        (output_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-        print(
-            f"{run_name}: {total_steps} updates, {teacher_steps} EMA then {total_steps - teacher_steps} predicted; "
-            f"global batch {config['global_batch_size']}",
-            flush=True,
-        )
+    # 冻结视觉和文本编码器，只更新模型的可训练参数。
+    encoders = Representations(**encoder_config).to(device).eval()
+    model_config: _ModelConfig = {
+        "mode": "wam",
+        "vision_dim": encoders.image_dim,
+        "text_dim": encoders.text_dim,
+        "horizon": model_options["horizon"],
+        "width": model_options["width"],
+        "world_depth": model_options["world_depth"],
+        "action_depth": model_options["action_depth"],
+    }
+    model = WAM(**model_config).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=options["lr"])
+    step = epoch = cursor = 0
+    run_config = {"seed": seed, "batch_size": options["batch_size"], "dataset": config["dataset"]}
 
-    def compute(batch: dict[str, Tensor], predicted: bool) -> tuple[Tensor, dict[str, Tensor]]:
-        batch = {key: value.to(device, non_blocking=use_bf16) for key, value in batch.items()}
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            losses = training_model(batch, use_prediction=predicted)
-            total = losses["world"] + args.action_weight * losses["action"] + args.sigreg_weight * losses["sigreg"]
-        return total, {"loss": total, **losses}
+    # 续训时核对配置，并恢复模型、优化器、批次位置和随机状态。
+    if args.resume is not None:
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if (model_config, encoder_config, split, run_config) != (
+            checkpoint["model_config"],
+            checkpoint["encoders"],
+            checkpoint["split"],
+            checkpoint["run_config"],
+        ):
+            raise SystemExit("Resume requires the same model, encoders, dataset, split, seed and batch size.")
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        stats = checkpoint["stats"]
+        step, epoch, cursor = (checkpoint[key] for key in ("step", "epoch", "cursor"))
+        torch.set_rng_state(checkpoint["rng"])
+        if device.type == "cuda" and checkpoint["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
+    output.mkdir(parents=True, exist_ok=True)
+    metrics_path = output / "metrics.jsonl"
+    device_stats = {key: value.to(device) for key, value in stats.items()}
 
-    step = 0
-    fields = ("split", "epoch", "step", "source", "loss", "world", "action", "sigreg", "subgoal_rmse")
-    path = model_dir / "last.pt"
-    with ExitStack() as stack:
-        log = None
-        if rank == 0:
-            stream = stack.enter_context((output_dir / "metrics.csv").open("w", newline="", buffering=1))
-            log = csv.DictWriter(stream, fieldnames=fields)
-            log.writeheader()
-        for epoch in range(1, args.epochs + 1):
-            training_model.train()
-            if train_sampler is not None:
-                train_sampler.set_epoch(epoch - 1)
-            count = min(len(train), total_steps - step)
-            for batch in tqdm(islice(train, count), total=count, desc=f"Epoch {epoch}", disable=rank != 0):
-                predicted = step >= teacher_steps
-                source = "predicted" if predicted else "ema"
+    with (
+        SummaryWriter(
+            log_dir=str(output / "tensorboard"),
+            purge_step=step + 1 if args.resume is not None else None,
+            flush_secs=10,
+        ) as writer,
+        tqdm(
+            total=options["steps"],
+            initial=step,
+            desc="训练进度",
+            unit="step",
+            dynamic_ncols=True,
+            disable=None,
+        ) as progress,
+    ):
+
+        def log(step, phase, **metrics):
+            line = json.dumps({"step": step, "phase": phase, **metrics})
+            with tqdm.external_write_mode():
+                print(line, flush=True)
+            with metrics_path.open("a") as stream:
+                stream.write(line + "\n")
+            for name, value in metrics.items():
+                writer.add_scalar(f"{phase}/{name}", value, step)
+
+        while step < options["steps"]:
+            loader, n_batches = batches(train, options, device, seed + epoch, cursor=cursor)
+            model.train()
+            for batch in islice(loader, options["steps"] - step):
                 optimizer.zero_grad(set_to_none=True)
-                loss, metrics = compute(batch, predicted)
-                loss.backward()
+                with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+                    # 动作分支始终以真实未来图像特征为条件。
+                    losses = model.loss(*encode(batch, encoders, device_stats, device))
+                    total = options["action_weight"] * losses["action"] + losses["world"]
+                total.backward()
                 optimizer.step()
-                model.update_target(args.ema_decay)
                 step += 1
-                if step in (1, teacher_steps, teacher_steps + 1, total_steps) or step % args.log_every == 0:
-                    values = torch.stack([value.detach() for value in metrics.values()])
-                    if distributed:
-                        dist.all_reduce(values)
-                        values.div_(world_size)
-                    if log is not None:
-                        log.writerow(
-                            dict(
-                                split="train",
-                                epoch=epoch,
-                                step=step,
-                                source=source,
-                                **dict(zip(metrics, values.tolist(), strict=True)),
-                            )
-                        )
+                cursor += 1
+                progress.update()
+                final = step == options["steps"]
+                if step == 1 or step % options["log_every"] == 0 or final:
+                    log(step, "train", loss=total.item(), **{key: value.item() for key, value in losses.items()})
 
-            training_model.eval()
-            val_sum = torch.zeros(5, device=device)
-            samples = 0
-            with torch.no_grad():
-                for batch in islice(val, args.val_batches):
-                    _, metrics = compute(batch, predicted)
-                    size = batch["actions"].size(0)
-                    val_sum.add_(torch.stack(list(metrics.values())), alpha=size)
-                    samples += size
-            val_sum.div_(samples)
-            if distributed:
-                dist.all_reduce(val_sum)
-                val_sum.div_(world_size)
-            if log is not None:
-                val_metrics = dict(zip(fields[4:], val_sum.tolist(), strict=True))
-                log.writerow(dict(split="val", epoch=epoch, step=step, source=source, **val_metrics))
-                print(f"Validation: loss={val_metrics['loss']:.4f}  action={val_metrics['action']:.4f}", flush=True)
-                pending = path.with_suffix(".tmp")
-                torch.save({"model": model.state_dict(), "model_config": model_config, "step": step}, pending)
-                pending.replace(path)
-            if step == total_steps:
-                break
-    if rank == 0:
-        print(f"Checkpoint: {path}")
+                # 定期验证，并通过替换临时文件保存完整的检查点。
+                if step % options["val_every"] == 0 or final:
+                    log(step, "val", **validate(model, encoders, val, device_stats, device, options, seed))
+                    model.train()
+                    pending = path.with_suffix(".tmp")
+                    torch.save(
+                        {
+                            "model": model.state_dict(),
+                            "model_config": model_config,
+                            "encoders": encoder_config,
+                            "stats": stats,
+                            "optimizer": optimizer.state_dict(),
+                            "step": step,
+                            "split": split,
+                            "epoch": epoch + (cursor == n_batches),
+                            "cursor": cursor % n_batches,
+                            "run_config": run_config,
+                            "rng": torch.get_rng_state(),
+                            "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                        },
+                        pending,
+                    )
+                    pending.replace(path)
+            epoch += 1
+            cursor = 0
+
+    if metrics_path.is_file():
+        _save_loss_curves(metrics_path)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,25 @@
+dataset: datasets/lerobot_libero
+seed: 42
+val_fraction: 0.1
+encoders:
+  vision_model: models/DINOv3-ViT-B
+  # vision_model: models/DINOv3-ViT-L
+  text_model: models/MiniLM-L6-v2
+model:
+  horizon: 8
+  width: 256
+  world_depth: 6
+  action_depth: 4
+training:
+  output: outputs/wam
+  device: cuda
+  steps: 20000
+  batch_size: 16
+  workers: 4
+  lr: 0.0001
+  action_weight: 1.0
+  world_weight: 1.0
+  log_every: 50
+  val_every: 500
+  val_batches: 8
+  ode_steps: 8
