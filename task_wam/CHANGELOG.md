@@ -1,5 +1,10 @@
 # 变更记录
 
+## 2026-12-08：World Model 离线评估
+
+- `scripts/eval_world.py` 在检查点的留出轨迹上比较单次采样、采样均值和复制当前，保存逐窗口误差与分相机汇总。
+- `tests/compare_world_goals.py` 用同一初始状态和动作噪声闭环对比三种子目标，输出配对成功率和双视角录像。
+
 ## 2026-12-07：切换到 LIBERO
 
 - 移除 FourRoom 代码；`scripts/train.py` 直接读取本地 LeRobot v3 轨迹，只支持双 FM 联合训练。

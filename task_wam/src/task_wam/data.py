@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import accumulate
+from itertools import accumulate, chain
 from pathlib import Path
 from typing import cast
 
@@ -24,7 +24,7 @@ _STATE = "observation.state"
 _ACTION = "action"
 
 
-def _layout(root: Path, *, video: bool, episode: int | None = None) -> tuple[dict, list[dict]]:
+def _layout(root: Path, *, video: bool, episode_ids: list[int] | None = None) -> tuple[dict, list[dict]]:
     info = json.loads((root / "meta/info.json").read_text())
     if info["codebase_version"] != "v3.0":
         raise ValueError(f"Expected LeRobot v3.0 data at {root}, found {info['codebase_version']}")
@@ -39,7 +39,7 @@ def _layout(root: Path, *, video: bool, episode: int | None = None) -> tuple[dic
             for camera in _CAMERAS
             for field in ("chunk_index", "file_index", "from_timestamp")
         )
-    filters = None if episode is None else [("episode_index", "=", episode)]
+    filters = None if episode_ids is None else [("episode_index", "in", episode_ids)]
     return info, pq.read_table(files, columns=columns, filters=filters).to_pylist()
 
 
@@ -92,29 +92,32 @@ class _Episode:
     index: int
     task: str
     state: Tensor
-    actions: Tensor
+    actions: Tensor | None
     times: np.ndarray
     videos: tuple[tuple[Path, float], ...]
 
 
 def _load_episodes(
-    root: Path, info: dict, rows: list[dict], tasks: dict[int, str], task_indices: list[int] | None
+    root: Path,
+    info: dict,
+    rows: list[dict],
+    tasks: dict[int, str],
+    task_indices: list[int] | None,
+    *,
+    include_actions: bool = True,
 ) -> dict[int, list[_Episode]]:
     by_file: dict[Path, list[dict]] = defaultdict(list)
     for row in rows:
         by_file[_shard(root, info["data_path"], row, "data")].append(row)
     by_task: dict[int, list[_Episode]] = defaultdict(list)
+    columns = ["index", "episode_index", "task_index", "timestamp", _STATE]
+    if include_actions:
+        columns.append(_ACTION)
     for path, group in by_file.items():
-        filters: list[tuple[str, str, int | list[int]]] = [
-            ("episode_index", "in", [row["episode_index"] for row in group])
-        ]
+        filters: list[tuple[str, str, list[int]]] = [("episode_index", "in", [row["episode_index"] for row in group])]
         if task_indices is not None:
             filters.append(("task_index", "in", task_indices))
-        table = pq.read_table(
-            path,
-            columns=["index", "episode_index", "task_index", "timestamp", _STATE, _ACTION],
-            filters=filters,
-        )
+        table = pq.read_table(path, columns=columns, filters=filters)
         if task_indices is not None:
             present = set(table["episode_index"].unique().to_pylist())
             group = [row for row in group if row["episode_index"] in present]
@@ -124,7 +127,7 @@ def _load_episodes(
             table[key].to_numpy() for key in ("index", "episode_index", "task_index", "timestamp")
         )
         state = torch.tensor(_matrix(table[_STATE], 8), dtype=torch.float32)
-        actions = torch.tensor(_matrix(table[_ACTION], 7), dtype=torch.float32)
+        actions = torch.tensor(_matrix(table[_ACTION], 7), dtype=torch.float32) if include_actions else None
         for row in group:
             episode = row["episode_index"]
             frames = _frame_slice(row, indices)
@@ -140,8 +143,20 @@ def _load_episodes(
                 )
                 for camera in _CAMERAS
             )
-            by_task[task].append(_Episode(episode, tasks[task], state[frames], actions[frames], times[frames], videos))
+            episode_actions = actions[frames] if actions is not None else None
+            by_task[task].append(_Episode(episode, tasks[task], state[frames], episode_actions, times[frames], videos))
     return by_task
+
+
+def _window_observations(episode: _Episode, t: int, future: int | None) -> dict:
+    times = [float(episode.times[t])]
+    if future is not None:
+        times.append(float(episode.times[future]))
+    views = [_decode(path, [offset + ts for ts in times]) for path, offset in episode.videos]
+    item = {"images": torch.stack([view[0] for view in views]), "state": episode.state[t], "task": episode.task}
+    if future is not None:
+        item["future_images"] = torch.stack([view[1] for view in views])
+    return item
 
 
 class _Windows(Dataset):
@@ -150,7 +165,7 @@ class _Windows(Dataset):
         self._episodes = episodes
         self._horizon = horizon
         self._include_future = include_future
-        self._ends = list(accumulate(len(episode.actions) - horizon for episode in episodes))
+        self._ends = list(accumulate(len(episode.times) - horizon for episode in episodes))
 
     def __len__(self) -> int:
         return self._ends[-1] if self._ends else 0
@@ -164,18 +179,29 @@ class _Windows(Dataset):
         episode = self._episodes[slot]
         t = index - (self._ends[slot - 1] if slot else 0)
         end = t + self._horizon
-        times = [float(episode.times[t])]
-        if self._include_future:
-            times.append(float(episode.times[end]))
-        views = [_decode(path, [offset + ts for ts in times]) for path, offset in episode.videos]
-        item = {
-            "images": torch.stack([view[0] for view in views]),
-            "state": episode.state[t],
-            "task": episode.task,
-            "actions": episode.actions[t:end],
-        }
-        if self._include_future:
-            item["future_images"] = torch.stack([view[1] for view in views])
+        item = _window_observations(episode, t, end if self._include_future else None)
+        item["actions"] = cast(Tensor, episode.actions)[t:end]
+        return item
+
+
+class _WorldEvalWindows(Dataset):
+    def __init__(self, episodes: list[_Episode], horizon: int, windows_per_episode: int):
+        self._horizon = horizon
+        self._windows: list[tuple[_Episode, int]] = []
+        for episode in episodes:
+            last = len(episode.times) - horizon - 1
+            count = min(windows_per_episode, last // (horizon + 1) + 1)
+            # Space the inclusive [t, t+H] windows without sharing even an endpoint.
+            starts = (last // 2,) if count == 1 else (i * last // (count - 1) for i in range(count))
+            self._windows.extend((episode, t) for t in starts)
+
+    def __len__(self) -> int:
+        return len(self._windows)
+
+    def __getitem__(self, index: int) -> dict:
+        episode, t = self._windows[index]
+        item = _window_observations(episode, t, t + self._horizon)
+        item.update(episode_index=episode.index, frame_index=t)
         return item
 
 
@@ -227,15 +253,29 @@ def make_datasets(
     train.sort(key=lambda episode: episode.index)
     val.sort(key=lambda episode: episode.index)
     state_mean, state_std = _moments(episode.state for episode in train)
-    action_mean, action_std = _moments(episode.actions for episode in train)
+    action_mean, action_std = _moments(cast(Tensor, episode.actions) for episode in train)
     stats = {"state_mean": state_mean, "state_std": state_std, "action_mean": action_mean, "action_std": action_std}
     return _Windows(train, horizon, include_future), _Windows(val, horizon, include_future), stats
+
+
+def make_world_eval_windows(
+    root: str | Path, episode_ids: list[int], horizon: int, windows_per_episode: int
+) -> _WorldEvalWindows:
+    """Read only the recorded held-out episodes and select fixed observation windows."""
+    root = Path(root)
+    info, rows = _layout(root, video=True, episode_ids=episode_ids)
+    rows = [row for row in rows if row["dataset_to_index"] - row["dataset_from_index"] > horizon]
+    if not rows or len(rows) != len(episode_ids):
+        raise ValueError("Dataset must contain every selected validation episode with a complete future window")
+    by_task = _load_episodes(root, info, rows, _task_names(root), None, include_actions=False)
+    episodes = sorted(chain.from_iterable(by_task.values()), key=lambda episode: episode.index)
+    return _WorldEvalWindows(episodes, horizon, windows_per_episode)
 
 
 def read_episode(root: str | Path, episode: int) -> tuple[str, np.ndarray]:
     """Read the task and original action sequence, without opening any video files."""
     root = Path(root)
-    info, rows = _layout(root, video=False, episode=episode)
+    info, rows = _layout(root, video=False, episode_ids=[episode])
     if not rows:
         raise IndexError(f"Unknown episode {episode} in {root}")
     (row,) = rows

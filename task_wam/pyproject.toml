@@ -61,5 +61,5 @@ extend-select = ["I", "UP"]
 # ==================== ty ====================
 [tool.ty.environment]
 root = ["./src"]
-extra-paths = ["./scripts"]
+extra-paths = ["./scripts", "."]
 python-version = "3.11"

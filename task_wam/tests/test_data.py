@@ -101,3 +101,11 @@ def test_episode_split_and_window_alignment(tmp_path, monkeypatch):
 
     mixed_train, mixed_val, _ = data.make_datasets(tmp_path, 2, 17, 1 / 3, task_indices=[4, 15])
     assert set(mixed_train.episode_ids) | set(mixed_val.episode_ids) == {1, 2, 3, 7}
+
+    eval_windows = data.make_world_eval_windows(tmp_path, [3, 4], horizon=1, windows_per_episode=4)
+    assert [(item["episode_index"], item["frame_index"]) for item in eval_windows] == [(3, 0), (3, 3), (4, 0)]
+    last_window = eval_windows[1]
+    frame = starts[3] + 3
+    assert last_window["images"][0, 0, 0, 0].item() == frame
+    assert last_window["future_images"][0, 0, 0, 0].item() == frame + 1
+    assert "actions" not in last_window
