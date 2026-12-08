@@ -2,26 +2,16 @@
 
 import argparse
 import json
-import random
 from contextlib import closing
-from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
-from time import perf_counter
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import torch
-from torch import Tensor
 
-from scripts.eval import DATASET_SUITES, REPLAN_ACTIONS, configure_libero, policy_inputs, run_episode
-from task_wam.flow import _euler
-from task_wam.policy import WAMPolicy, denormalize_actions, normalize_state
-
-if TYPE_CHECKING:
-    from lerobot.envs.libero import LiberoEnv
-    from lerobot.processor.env_processor import LiberoProcessorStep
+from scripts.eval import DATASET_SUITES, REPLAN_ACTIONS, configure_libero, make_env, rollout_policy
+from task_wam.policy import WAMPolicy
 
 MODES = ("single", "mean", "copy_current")
 
@@ -49,88 +39,15 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def _rollout(
-    policy: WAMPolicy,
-    processor: "LiberoProcessorStep",
-    env: "LiberoEnv",
-    text: Tensor,
-    *,
-    episode: int,
-    seed: int,
-    goal_samples: int,
-    ode_steps: int,
-    budget: int,
-    video: Path | None,
-) -> dict:
-    model = policy.model
-    world = model.world
-    if world is None:
-        raise ValueError("The checkpoint has no World Model")
-    action_rng, first_world_rng, extra_world_rng = (
-        torch.Generator(device=policy.device).manual_seed(3 * seed + offset) for offset in range(3)
-    )
-    elapsed_ms = 0.0
-    replans = 0
-    initial = sha256()
-
-    @torch.inference_mode()
-    def next_actions(observation: dict, step: int) -> np.ndarray:
-        nonlocal elapsed_ms, replans
-        start = perf_counter()
-        images, state = policy_inputs(observation, processor)
-        if step == 0:
-            initial.update(images.numpy().tobytes())
-            initial.update(state.numpy().tobytes())
-        current = policy.encoders.images(images.to(policy.device))
-        proprio = model.proprio(normalize_state(state.to(policy.device), policy.stats))
-        goal = current
-        if goal_samples:
-            context = world.condition(current, proprio, text)
-            shape = (1, world.tokens, world.channels)
-            # The single and mean arms share their first draw, and their extra draws never touch the action stream.
-            noise = torch.randn(shape, device=policy.device, dtype=torch.float32, generator=first_world_rng)
-            if goal_samples > 1:
-                extra = torch.randn(
-                    (goal_samples - 1, *shape[1:]), device=policy.device, dtype=torch.float32, generator=extra_world_rng
-                )
-                noise = torch.cat((noise, extra))
-                context = context.expand(goal_samples, -1, -1)
-            prediction = _euler(world, noise, context, ode_steps)
-            if goal_samples > 1:
-                prediction = prediction.mean(dim=0, keepdim=True)
-            goal = prediction.reshape_as(current)
-
-        action = model.action
-        context = action.condition(current, proprio, text, goal)
-        noise = torch.randn(
-            (1, action.tokens, action.channels), device=policy.device, dtype=torch.float32, generator=action_rng
-        )
-        chunk = _euler(action, noise, context, ode_steps)
-        count = min(REPLAN_ACTIONS, budget - step)
-        actions = denormalize_actions(chunk[0, :count], policy.stats).cpu().numpy()
-        elapsed_ms += (perf_counter() - start) * 1000
-        replans += 1
-        return actions
-
-    success, steps = run_episode(env, episode, seed, budget, next_actions, video)
-    return {
-        "success": int(success),
-        "steps": steps,
-        "replans": replans,
-        "total_replan_ms": elapsed_ms,
-        "initial_observation_sha256": initial.hexdigest(),
-    }
-
-
 def _summarize(rows: pd.DataFrame) -> dict:
     modes = rows.groupby("mode", sort=False)
     overall = modes.agg(successes=("success", "sum"), episodes=("success", "size"))
     overall["success_rate"] = overall["successes"] / overall["episodes"]
-    overall["mean_replan_ms"] = modes["total_replan_ms"].sum() / modes["replans"].sum()
+    overall["mean_replan_ms"] = modes["total_replan_ms"].sum() / modes["replans"].sum().replace(0, np.nan)
     by_task = rows.groupby(["task_id", "mode"])["success"].agg(successes="sum", episodes="size")
     paired = rows.pivot(index=["task_id", "episode"], columns="mode", values="success")
     comparisons = {}
-    for baseline, candidate in combinations(MODES, 2):
+    for baseline, candidate in combinations(overall.index, 2):
         delta = paired[candidate] - paired[baseline]
         comparisons[f"{candidate}_vs_{baseline}"] = {
             "wins": int((delta > 0).sum()),
@@ -147,7 +64,7 @@ def _summarize(rows: pd.DataFrame) -> dict:
 def main() -> None:
     args = parse_args()
     configure_libero()
-    from lerobot.envs.libero import TASK_SUITE_MAX_STEPS, LiberoEnv
+    from lerobot.envs.libero import TASK_SUITE_MAX_STEPS
     from lerobot.processor.env_processor import LiberoProcessorStep
     from libero.libero import benchmark
 
@@ -157,6 +74,8 @@ def main() -> None:
         raise SystemExit("--task-id must be a valid index in the selected suite")
     budget = args.max_steps or TASK_SUITE_MAX_STEPS[suite.name]
     policy = WAMPolicy.from_checkpoint(args.checkpoint, torch.device(args.device))
+    if policy.model.world is None:
+        raise SystemExit("The checkpoint has no World Model.")
     processor = LiberoProcessorStep()
     args.output.mkdir(parents=True)
     if args.videos:
@@ -176,13 +95,8 @@ def main() -> None:
                 video = None
                 if args.videos:
                     video = args.output / "videos" / f"task{task_id:03d}_episode{episode:03d}_{mode}.mp4"
-                # Reusing a simulator can leave its next reset dependent on the previous rollout.
-                random.seed(seed)
-                np.random.seed(seed)
-                with closing(
-                    LiberoEnv(suite, task_id, suite.name, obs_type="pixels_agent_pos", control_mode="relative")
-                ) as env:
-                    result = _rollout(
+                with closing(make_env(suite, task_id, seed)) as env:
+                    result = rollout_policy(
                         policy,
                         processor,
                         env,

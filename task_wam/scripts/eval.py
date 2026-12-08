@@ -1,24 +1,31 @@
 """Evaluate a Task WAM checkpoint or replay a local demonstration on LIBERO."""
 
 import argparse
+import csv
 import json
 import os
 import random
 from collections.abc import Callable
 from contextlib import closing, nullcontext
+from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
-from statistics import mean
 from time import perf_counter
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import numpy as np
 import torch
+
+from task_wam.flow import _euler
+from task_wam.policy import WAMPolicy, denormalize_actions, normalize_state
 
 if TYPE_CHECKING:
     from gymnasium.spaces import Box
     from lerobot.envs.libero import LiberoEnv
     from lerobot.processor.env_processor import LiberoProcessorStep
+
+    class _NamedSuite(Protocol):
+        name: str
 
     class _VideoWriter(Protocol):
         def append_data(self, frame: np.ndarray, /) -> None: ...
@@ -51,6 +58,23 @@ def configure_libero() -> None:
                 json.dump({name: str(path) for name, path in paths.items()}, stream)  # JSON is valid YAML.
         except FileExistsError:
             pass  # Another evaluator created the config.
+
+
+def make_env(suite: "_NamedSuite", task_id: int, seed: int, size: int = 256) -> "LiberoEnv":
+    from lerobot.envs.libero import LiberoEnv
+
+    # A reused simulator can leave reset dependent on the previous rollout.
+    random.seed(seed)
+    np.random.seed(seed)
+    return LiberoEnv(
+        suite,
+        task_id,
+        suite.name,
+        obs_type="pixels_agent_pos",
+        control_mode="relative",
+        observation_height=size,
+        observation_width=size,
+    )
 
 
 def _camera_views(observation: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -110,8 +134,110 @@ def run_episode(
     return False, step
 
 
-def latency(latencies: list[float]) -> str:
-    return f"{mean(latencies) * 1_000:.1f}" if latencies else "n/a"
+def observation_fingerprint(images: torch.Tensor, state: torch.Tensor) -> str:
+    digest = sha256(images.numpy().tobytes())
+    digest.update(state.numpy().tobytes())
+    return digest.hexdigest()
+
+
+class _GoalUnavailable(Exception):
+    """The oracle cannot align the current observation to its reference."""
+
+
+class _RolloutResult(TypedDict):
+    success: int
+    steps: int
+    replans: int
+    total_replan_ms: float
+    initial_observation_sha256: str | None
+    alignment_lost: bool
+
+
+def rollout_policy(
+    policy: WAMPolicy,
+    processor: "LiberoProcessorStep",
+    env: "LiberoEnv",
+    text: torch.Tensor,
+    *,
+    episode: int,
+    seed: int,
+    ode_steps: int,
+    budget: int,
+    video: Path | None,
+    goal_samples: int = 1,
+    oracle_goal: Callable[[dict, int], torch.Tensor | None] | None = None,
+) -> _RolloutResult:
+    model = policy.model
+    world = model.world
+    if world is None and (goal_samples != 1 or oracle_goal is not None):
+        raise ValueError("Subgoal comparisons require a World Model")
+    action_rng, first_world_rng, extra_world_rng = (
+        torch.Generator(device=policy.device).manual_seed(3 * seed + offset) for offset in range(3)
+    )
+    elapsed_ms = 0.0
+    replans = 0
+    initial = ""
+
+    @torch.inference_mode()
+    def next_actions(observation: dict, step: int) -> np.ndarray:
+        nonlocal elapsed_ms, replans, initial
+        start = perf_counter()
+        images, state = policy_inputs(observation, processor)
+        if step == 0:
+            initial = observation_fingerprint(images, state)
+        goal = None
+        if oracle_goal is not None:
+            goal = oracle_goal(observation, step)
+            if goal is None:
+                raise _GoalUnavailable(step)
+        current = policy.encoders.images(images.to(policy.device))
+        proprio = model.proprio(normalize_state(state.to(policy.device), policy.stats))
+        if world is not None and goal is None:
+            goal = current
+            if goal_samples:
+                context = world.condition(current, proprio, text)
+                shape = (1, world.tokens, world.channels)
+                # The single and mean arms share their first draw; neither stream advances the action RNG.
+                noise = torch.randn(shape, device=policy.device, dtype=torch.float32, generator=first_world_rng)
+                if goal_samples > 1:
+                    extra = torch.randn(
+                        (goal_samples - 1, *shape[1:]),
+                        device=policy.device,
+                        dtype=torch.float32,
+                        generator=extra_world_rng,
+                    )
+                    noise = torch.cat((noise, extra))
+                    context = context.expand(goal_samples, -1, -1)
+                prediction = _euler(world, noise, context, ode_steps)
+                if goal_samples > 1:
+                    prediction = prediction.mean(dim=0, keepdim=True)
+                goal = prediction.reshape_as(current)
+
+        action = model.action
+        context = action.condition(current, proprio, text, goal)
+        noise = torch.randn(
+            (1, action.tokens, action.channels), device=policy.device, dtype=torch.float32, generator=action_rng
+        )
+        chunk = _euler(action, noise, context, ode_steps)
+        count = min(REPLAN_ACTIONS, budget - step)
+        actions = denormalize_actions(chunk[0, :count], policy.stats).cpu().numpy()
+        elapsed_ms += (perf_counter() - start) * 1000
+        replans += 1
+        return actions
+
+    alignment_lost = False
+    try:
+        success, steps = run_episode(env, episode, seed, budget, next_actions, video)
+    except _GoalUnavailable as exc:
+        success, steps, alignment_lost = False, int(exc.args[0]), True
+    return {
+        "success": int(success),
+        "steps": steps,
+        "replans": replans,
+        "total_replan_ms": elapsed_ms,
+        "initial_observation_sha256": initial,
+        "alignment_lost": alignment_lost,
+    }
 
 
 def main() -> None:
@@ -128,6 +254,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=8, help="Euler steps per flow")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--video-dir", type=Path, help="Write one side-by-side main and wrist camera MP4 per episode")
+    parser.add_argument("--output", type=Path, help="Save per_episode.csv and summary.json (defaults to --video-dir)")
     args = parser.parse_args()
     if args.episodes < 1 or args.steps < 1 or (args.max_steps is not None and args.max_steps < 1):
         parser.error("--episodes, --steps, and --max-steps must be positive")
@@ -135,7 +262,7 @@ def main() -> None:
         parser.error("--seed, --task-id, and --replay-episode must be nonnegative")
 
     configure_libero()
-    from lerobot.envs.libero import TASK_SUITE_MAX_STEPS, LiberoEnv
+    from lerobot.envs.libero import TASK_SUITE_MAX_STEPS
     from libero.libero import benchmark
 
     suites = benchmark.get_benchmark_dict()
@@ -157,11 +284,12 @@ def main() -> None:
         task_ids = (task_id,)
         max_steps = min(args.max_steps or len(demonstration), len(demonstration))
         policy = None
-        print(f"Demonstration {args.replay_episode}: benchmark initial-state replay, not an exact simulator replay.")
+        print("Demonstration replay uses benchmark initial states, not the original demonstration initial state.")
+
+        def replay_actions(observation: dict, step: int) -> np.ndarray:
+            return demonstration[step:max_steps]
     else:
         from lerobot.processor.env_processor import LiberoProcessorStep
-
-        from task_wam.policy import WAMPolicy
 
         suite = suites[args.suite or "libero_spatial"]()
         if args.task_id is not None and args.task_id >= len(suite.tasks):
@@ -173,54 +301,100 @@ def main() -> None:
 
     if args.video_dir:
         args.video_dir.mkdir(parents=True, exist_ok=True)
-    successes = 0
-    all_latencies: list[float] = []
+    rows = []
+    by_task = []
+    total_replans = 0
+    total_replan_ms = 0.0
     for task_id in task_ids:
-        random.seed(args.seed)
-        np.random.seed(args.seed % 2**32)
-        latencies: list[float] = []
-        with closing(
-            LiberoEnv(suite, task_id, suite.name, obs_type="pixels_agent_pos", control_mode="relative")
-        ) as env:
-            if policy is None:
-
-                def next_actions(observation: dict, step: int) -> np.ndarray:
-                    return demonstration[step:max_steps]
-            else:
-                text = policy.encode_task(env.task_description)
-                if policy.device.type == "cuda":
-                    torch.cuda.synchronize(policy.device)  # Exclude the one-time text encoding.
-
-                def next_actions(
-                    observation: dict, step: int, *, text: torch.Tensor = text, latencies: list[float] = latencies
-                ) -> np.ndarray:
-                    start = perf_counter()
-                    images, state = policy_inputs(observation, processor)
-                    actions = policy.plan(
-                        images, state, text, steps=args.steps, count=min(REPLAN_ACTIONS, max_steps - step)
+        task = suite.get_task(task_id).language
+        if policy is not None:
+            text = policy.encode_task(task)
+            if policy.device.type == "cuda":
+                torch.cuda.synchronize(policy.device)
+        successes = 0
+        for episode in range(args.episodes):
+            video = None
+            if args.video_dir:
+                prefix = f"replay{args.replay_episode:04d}_" if policy is None else ""
+                video = args.video_dir / f"{prefix}{suite.name}_task{task_id:03d}_episode{episode:03d}.mp4"
+            seed = (args.seed + episode) % 2**32
+            with closing(make_env(suite, task_id, seed)) as env:
+                if policy is None:
+                    success, steps = run_episode(env, episode, seed, max_steps, replay_actions, video)
+                    result: _RolloutResult = {
+                        "success": int(success),
+                        "steps": steps,
+                        "replans": 0,
+                        "total_replan_ms": 0.0,
+                        "initial_observation_sha256": None,
+                        "alignment_lost": False,
+                    }
+                else:
+                    result = rollout_policy(
+                        policy,
+                        processor,
+                        env,
+                        text,
+                        episode=episode,
+                        seed=seed,
+                        ode_steps=args.steps,
+                        budget=max_steps,
+                        video=video,
                     )
-                    latencies.append(perf_counter() - start)  # plan's CPU transfer waits for the result.
-                    return actions.numpy()
+            successes += result["success"]
+            replans = result["replans"]
+            elapsed_ms = result["total_replan_ms"]
+            total_replans += replans
+            total_replan_ms += elapsed_ms
+            replan_ms = f"{elapsed_ms / replans:.1f}" if replans else "n/a"
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "task": task,
+                    "episode": episode,
+                    "seed": seed,
+                    "video": str(video) if video else "",
+                    **result,
+                }
+            )
+            print(
+                f"{suite.name} task={task_id} episode={episode} success={result['success']} steps={result['steps']} "
+                f"replan_ms={replan_ms}" + (f" video={video}" if video else ""),
+                flush=True,
+            )
+        by_task.append({"task_id": task_id, "task": task, "successes": successes, "episodes": args.episodes})
 
-            for episode in range(args.episodes):
-                video = None
-                if args.video_dir:
-                    prefix = f"replay{args.replay_episode:04d}_" if policy is None else ""
-                    video = args.video_dir / f"{prefix}{suite.name}_task{task_id:03d}_episode{episode:03d}.mp4"
-                before = len(latencies)
-                seed = (args.seed + episode) % 2**32
-                success, steps = run_episode(env, episode, seed, max_steps, next_actions, video)
-                successes += success
-                print(
-                    f"{suite.name} task={task_id} episode={episode} success={int(success)} steps={steps} "
-                    f"replan_ms={latency(latencies[before:])}" + (f" video={video}" if video else "")
-                )
-        all_latencies.extend(latencies)
-
+    successes = sum(task["successes"] for task in by_task)
+    mean_replan_ms = total_replan_ms / total_replans if total_replans else None
+    success_rate = successes / len(rows)
+    latency = f"{mean_replan_ms:.1f}" if mean_replan_ms is not None else "n/a"
     print(
-        f"{suite.name}: {successes}/{len(task_ids) * args.episodes} successful; "
-        f"mean_replan_ms={latency(all_latencies)} replans={len(all_latencies)}"
+        f"{suite.name}: {successes}/{len(rows)} successful ({success_rate:.1%}); "
+        f"mean_replan_ms={latency} replans={total_replans}"
     )
+    if output := args.output or args.video_dir:
+        output.mkdir(parents=True, exist_ok=True)
+        with (output / "per_episode.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        summary = {
+            "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+            "replay_episode": args.replay_episode,
+            "suite": suite.name,
+            "seed": args.seed,
+            "device": args.device if policy is not None else None,
+            "ode_steps": args.steps if policy is not None else None,
+            "max_steps": max_steps,
+            "replan_actions": REPLAN_ACTIONS if policy is not None else None,
+            "successes": successes,
+            "episodes": len(rows),
+            "success_rate": success_rate,
+            "mean_replan_ms": mean_replan_ms,
+            "by_task": by_task,
+        }
+        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(f"Results: {output}")
 
 
 if __name__ == "__main__":

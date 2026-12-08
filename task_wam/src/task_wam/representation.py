@@ -1,18 +1,24 @@
-"""Frozen visual patch and task-language representations."""
+"""Visual patch features with an optional EMA target, and frozen language features."""
 
 import math
+from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
 
+if TYPE_CHECKING:
+    from transformers import PreTrainedModel
+
 GRID_SIZE = 4
 
 
 class Representations(nn.Module):
     projection: Tensor | None
+    target_vision: "PreTrainedModel | None"
 
     def __init__(
         self,
@@ -22,6 +28,7 @@ class Representations(nn.Module):
         super().__init__()
         self.processor = AutoImageProcessor.from_pretrained(vision_model, use_fast=True)
         self.vision = AutoModel.from_pretrained(vision_model)
+        self.target_vision = None
         self.tokenizer = AutoTokenizer.from_pretrained(text_model)
         self.language = AutoModel.from_pretrained(text_model)
 
@@ -39,19 +46,46 @@ class Representations(nn.Module):
         self.requires_grad_(False)
         self.eval()
 
-    def train(self, mode: bool = True):
-        # In particular, DINOv3 perturbs its patch coordinates in training mode.
-        return super().train(False)
+    @classmethod
+    def from_checkpoint(cls, checkpoint: dict, *, with_target: bool = False) -> "Representations":
+        encoders = cls(**checkpoint["encoders"])
+        encoders.load_vision(checkpoint, with_target=with_target)
+        return encoders
+
+    def load_vision(self, checkpoint: dict, *, with_target: bool = False) -> None:
+        if (weights := checkpoint.get("vision_online")) is not None:
+            self.vision.load_state_dict(weights)
+        if with_target and (weights := checkpoint.get("vision_target")) is not None:
+            self.init_target().load_state_dict(weights)
+
+    def init_target(self) -> "PreTrainedModel":
+        self.target_vision = deepcopy(self.vision).requires_grad_(False).eval()
+        return self.target_vision
 
     @torch.no_grad()
+    def update_target(self, momentum: float) -> None:
+        if self.target_vision is not None:
+            torch._foreach_lerp_(list(self.target_vision.parameters()), list(self.vision.parameters()), 1 - momentum)
+
+    def train(self, mode: bool = True):
+        # Eval mode fixes DINOv3 patch coordinates without disabling gradients.
+        return super().train(False)
+
     def images(self, pixels: Tensor) -> Tensor:
         """Encode uint8 RGB [B, 2, 3, H, W] as [B, 2, 16, D]."""
+        return self._images(pixels, self.vision)
+
+    @torch.no_grad()
+    def future_images(self, pixels: Tensor) -> Tensor:
+        return self._images(pixels, self.vision if self.target_vision is None else self.target_vision)
+
+    def _images(self, pixels: Tensor, vision: "PreTrainedModel") -> Tensor:
         values = self.processor(
-            pixels.flatten(0, 1), input_data_format="channels_first", return_tensors="pt", device=self.vision.device
+            pixels.flatten(0, 1), input_data_format="channels_first", return_tensors="pt", device=vision.device
         )["pixel_values"]
         height = values.size(-2) // self.patch_size[0]
         width = values.size(-1) // self.patch_size[1]
-        tokens = self.vision(pixel_values=values).last_hidden_state
+        tokens = vision(pixel_values=values).last_hidden_state
         # Both DINO families prepend CLS and any registers; use the actual patch count.
         grid = tokens[:, -(height * width) :].transpose(1, 2).unflatten(-1, (height, width))
         with torch.autocast(device_type=grid.device.type, enabled=False):

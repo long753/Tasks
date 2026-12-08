@@ -20,6 +20,7 @@ class _VisualFlow(ConditionalFlow):
         depth: int,
         *,
         uses_subgoal: bool = False,
+        fuse_context: bool = False,
     ):
         super().__init__(tokens, channels, width, depth)
         self.image_input = nn.Linear(vision_dim, width)
@@ -28,6 +29,17 @@ class _VisualFlow(ConditionalFlow):
         self.image_role = nn.Parameter(torch.randn(2, width) * 0.02) if uses_subgoal else None
         self.state_text_position = nn.Parameter(torch.randn(2, width) * 0.02)
         self.context_norm = nn.LayerNorm(width)
+        self.context_fusion = None
+        if fuse_context:
+            block = nn.TransformerEncoderLayer(
+                width, 4, 4 * width, dropout=0.0, activation="gelu", batch_first=True, norm_first=True
+            )
+            # Start as the identity without cutting the first gradients to the two residual outputs.
+            for output in (block.self_attn.out_proj, block.linear2):
+                nn.init.zeros_(output.weight)
+                assert output.bias is not None
+                nn.init.zeros_(output.bias)
+            self.context_fusion = block
 
     def _image_tokens(self, images: Tensor, role: int) -> Tensor:
         tokens = self.image_input(images)
@@ -42,7 +54,10 @@ class _VisualFlow(ConditionalFlow):
         tokens = [self._image_tokens(images, 0), state_text]
         if subgoal is not None:
             tokens.append(self._image_tokens(subgoal, 1))
-        return self.context_norm(torch.cat(tokens, dim=1))
+        context = torch.cat(tokens, dim=1)
+        if self.context_fusion is not None:
+            context = self.context_fusion(context)
+        return self.context_norm(context)
 
 
 class WAM(nn.Module):
@@ -55,13 +70,22 @@ class WAM(nn.Module):
         width: int,
         world_depth: int,
         action_depth: int,
+        world_context_fusion: bool = False,
     ):
         super().__init__()
         if mode not in ("wam", "action_only"):
             raise ValueError(f"Unknown model mode: {mode!r}")
         self.proprio = nn.Sequential(nn.Linear(8, width), nn.SiLU(), nn.Linear(width, width))
         self.world = (
-            _VisualFlow(_IMAGE_SHAPE[0] * _IMAGE_SHAPE[1], vision_dim, vision_dim, text_dim, width, world_depth)
+            _VisualFlow(
+                _IMAGE_SHAPE[0] * _IMAGE_SHAPE[1],
+                vision_dim,
+                vision_dim,
+                text_dim,
+                width,
+                world_depth,
+                fuse_context=world_context_fusion,
+            )
             if mode == "wam"
             else None
         )
@@ -97,13 +121,7 @@ class WAM(nn.Module):
         self, images: Tensor, state: Tensor, text: Tensor, subgoal: Tensor | None = None, steps: int = 8
     ) -> Tensor:
         if self.world is not None and subgoal is None:
-            raise ValueError("WAM action sampling requires a subgoal; use plan to predict one")
+            raise ValueError("WAM action sampling requires a subgoal; call sample_future first")
         if self.world is None and subgoal is not None:
             raise ValueError("Action-only mode does not use a subgoal")
         return self.action.sample(self.action.condition(images, self.proprio(state), text, subgoal), steps)
-
-    @torch.no_grad()
-    def plan(self, images: Tensor, state: Tensor, text: Tensor, steps: int = 8) -> Tensor:
-        proprio = self.proprio(state)
-        subgoal = self._sample_future(images, proprio, text, steps) if self.world is not None else None
-        return self.action.sample(self.action.condition(images, proprio, text, subgoal), steps)

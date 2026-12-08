@@ -37,3 +37,36 @@ def test_euler_uses_left_times_and_latest_state():
     # Each step multiplies the state by 1 ± dt * (1 + t), at t = 0, 1/4, 1/2, 3/4.
     factors = torch.tensor([1.25 * 1.3125 * 1.375 * 1.4375, 0.75 * 0.6875 * 0.625 * 0.5625])
     torch.testing.assert_close(_euler(field, start, rates, steps=4), start * factors[:, None, None])
+
+
+def test_world_context_fusion_preserves_predictions_at_init_and_can_learn():
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        baseline = WAM("wam", 8, 6, 3, 16, 1, 1)
+        fused = WAM("wam", 8, 6, 3, 16, 1, 1, world_context_fusion=True)
+        fused.load_state_dict(fused.state_dict() | baseline.state_dict())
+        images = torch.randn(2, 2, 16, 8)
+        state = torch.randn(2, 8)
+        text = torch.randn(2, 6)
+        noise = torch.randn(2, 32, 8)
+        future = torch.randn_like(images)
+        actions = torch.randn(2, 3, 7)
+
+        assert baseline.world is not None and fused.world is not None
+        block = fused.world.context_fusion
+        assert block is not None and fused.action.context_fusion is None
+        with torch.no_grad():
+            context = baseline.world.condition(images, baseline.proprio(state), text)
+            fused_context = fused.world.condition(images, fused.proprio(state), text)
+            torch.testing.assert_close(fused_context, context, atol=0, rtol=0)
+            torch.testing.assert_close(
+                _euler(fused.world, noise, fused_context, 2), _euler(baseline.world, noise, context, 2), atol=0, rtol=0
+            )
+
+        optimizer = torch.optim.SGD(block.parameters(), lr=0.1)
+        fused.loss(images, state, text, actions, future)["world"].backward()
+        for output in (block.self_attn.out_proj, block.linear2):
+            grad = output.weight.grad
+            assert grad is not None and torch.count_nonzero(grad) > 0
+        optimizer.step()
+        assert not torch.equal(fused.world.condition(images, fused.proprio(state), text), context)

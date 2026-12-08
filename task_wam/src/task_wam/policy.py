@@ -30,19 +30,13 @@ class WAMPolicy:
         self.device = device
 
     @classmethod
-    def from_checkpoint(cls, path: Path, device: torch.device) -> "WAMPolicy":
+    def from_checkpoint(cls, path: Path, device: torch.device, *, with_target: bool = False) -> "WAMPolicy":
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         model = WAM(**checkpoint["model_config"])
         model.load_state_dict(checkpoint["model"])
-        return cls(model, Representations(**checkpoint["encoders"]), checkpoint["stats"], device)
+        encoders = Representations.from_checkpoint(checkpoint, with_target=with_target)
+        return cls(model, encoders, checkpoint["stats"], device)
 
     @torch.inference_mode()
     def encode_task(self, task: str) -> Tensor:
         return self.encoders.text([task])
-
-    @torch.inference_mode()
-    def plan(self, images: Tensor, state: Tensor, text: Tensor, *, steps: int, count: int) -> Tensor:
-        features = self.encoders.images(images.to(self.device))
-        state = normalize_state(state.to(self.device), self.stats)
-        actions = self.model.plan(features, state, text, steps=steps)
-        return denormalize_actions(actions[0, :count], self.stats).cpu()

@@ -27,6 +27,7 @@ class _ModelConfig(TypedDict):
     width: int
     world_depth: int
     action_depth: int
+    world_context_fusion: bool
 
 
 def parse_args():
@@ -34,19 +35,41 @@ def parse_args():
     parser.add_argument("--config", type=Path, default=Path("config/train.yaml"))
     parser.add_argument("--task-index", type=int, nargs="+", help="Select dataset task indices (default: all tasks)")
     parser.add_argument("--vision-model", help="Hugging Face ID or local pretrained checkpoint directory")
-    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--world-context-fusion", action=argparse.BooleanOptionalAction, default=None)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path, help="Restore all training state")
+    source.add_argument("--init-from", type=Path, help="Start a new run with checkpoint weights and a new optimizer")
     parser.add_argument("--device")
     parser.add_argument("--output")
     for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps"):
         parser.add_argument(f"--{name}", type=int)
+    for name in ("lr", "vision-lr", "ema-momentum"):
+        parser.add_argument(f"--{name}", type=float)
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())
-    for name in ("device", "output", "steps", "batch_size", "workers", "val_batches", "ode_steps"):
+    for name in (
+        "device",
+        "output",
+        "steps",
+        "batch_size",
+        "workers",
+        "val_batches",
+        "ode_steps",
+        "lr",
+        "vision_lr",
+        "ema_momentum",
+    ):
         if (value := getattr(args, name)) is not None:
             config["training"][name] = value
     if args.vision_model is not None:
         config["encoders"]["vision_model"] = args.vision_model
+    if args.world_context_fusion is not None:
+        config["model"]["world_context_fusion"] = args.world_context_fusion
     options = config["training"]
+    options.setdefault("vision_lr", 0.0)
+    options.setdefault("ema_momentum", 0.996)
+    if not (options["lr"] > 0 and options["vision_lr"] >= 0 and 0 < options["ema_momentum"] < 1):
+        parser.error("--lr must be positive, --vision-lr nonnegative and --ema-momentum in (0, 1)")
     for name in ("steps", "batch_size", "val_batches", "ode_steps", "log_every", "val_every"):
         if options[name] < 1:
             parser.error(f"{name} must be positive")
@@ -72,17 +95,30 @@ def encode(batch, encoders, stats, device):
     state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
     text = encoders.text(batch["task"])
     actions = normalize_actions(batch["actions"].to(device, non_blocking=True), stats)
-    future = encoders.images(batch["future_images"].to(device, non_blocking=True))
+    future = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
     return images, state, text, actions, future
 
 
 @torch.no_grad()
-def validate(model, encoders, dataset, stats, device, options, seed):
+def _vision_reference(encoders, dataset, device, options, seed):
+    loader, _ = batches(dataset, options, device, seed)
+    with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+        return torch.cat(
+            [
+                encoders.images(batch["images"].to(device, non_blocking=True))
+                for batch in islice(loader, options["val_batches"])
+            ]
+        )
+
+
+@torch.no_grad()
+def validate(model, encoders, dataset, stats, device, options, seed, *, vision_reference=None):
     model.eval()
     steps = options["ode_steps"]
     devices = [device] if device.type == "cuda" else []
     loader, _ = batches(dataset, options, device, seed)
     sums, counts = {}, {}
+    visual_features = []
     with torch.random.fork_rng(devices), torch.autocast(device.type, torch.bfloat16, enabled=bool(devices)):
         torch.random.default_generator.manual_seed(seed)
         if devices:
@@ -90,6 +126,8 @@ def validate(model, encoders, dataset, stats, device, options, seed):
                 torch.cuda.manual_seed(seed)
         for batch in islice(loader, options["val_batches"]):
             images, state, text, actions, future = encode(batch, encoders, stats, device)
+            if vision_reference is not None:
+                visual_features.append(images)
             prediction = model.sample_future(images, state, text, steps)
             values = {
                 "world_sample_mse": F.mse_loss(prediction.float(), future.float()),
@@ -105,7 +143,15 @@ def validate(model, encoders, dataset, stats, device, options, seed):
                 count = len(actions)
                 sums[name] = sums.get(name, 0.0) + value.item() * count
                 counts[name] = counts.get(name, 0) + count
-    return {name: total / counts[name] for name, total in sums.items()}
+    scores = {name: total / counts[name] for name, total in sums.items()}
+    if vision_reference is not None:
+        features = torch.cat(visual_features)
+        scores.update(
+            vision_variance=features.var(dim=0, correction=0).mean().item(),
+            vision_reference_variance=vision_reference.var(dim=0, correction=0).mean().item(),
+            vision_cosine_drift=(1 - F.cosine_similarity(features, vision_reference, dim=-1).mean()).item(),
+        )
+    return scores
 
 
 def _save_loss_curves(metrics_path: Path) -> None:
@@ -173,7 +219,7 @@ def main():
         raise SystemExit("No held-out windows; reserve at least one validation episode.")
     split = {"train": list(train.episode_ids), "val": list(val.episode_ids)}
 
-    # 冻结视觉和文本编码器，只更新模型的可训练参数。
+    # MiniLM 始终冻结；视觉编码器默认冻结，可启用全量微调和 EMA 目标。
     encoders = Representations(**encoder_config).to(device).eval()
     model_config: _ModelConfig = {
         "mode": "wam",
@@ -183,29 +229,65 @@ def main():
         "width": model_options["width"],
         "world_depth": model_options["world_depth"],
         "action_depth": model_options["action_depth"],
+        "world_context_fusion": model_options.get("world_context_fusion", False),
     }
     model = WAM(**model_config).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=options["lr"])
-    step = epoch = cursor = 0
+    tune_vision = options["vision_lr"] > 0
+    visual_training = {name: options[name] for name in ("vision_lr", "ema_momentum")} if tune_vision else None
     run_config = {"seed": seed, "batch_size": options["batch_size"], "dataset": config["dataset"]}
 
-    # 续训时核对配置，并恢复模型、优化器、批次位置和随机状态。
-    if args.resume is not None:
-        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
-        if (model_config, encoder_config, split, run_config) != (
-            checkpoint["model_config"],
+    source = args.resume or args.init_from
+    checkpoint = torch.load(source, map_location="cpu", weights_only=True, mmap=True) if source else None
+    if checkpoint is not None:
+        saved_model_config = {"world_context_fusion": False, **checkpoint["model_config"]}
+        add_fusion = (
+            args.init_from is not None
+            and model_config["world_context_fusion"]
+            and not saved_model_config["world_context_fusion"]
+        )
+        if add_fusion:
+            saved_model_config["world_context_fusion"] = True
+        if (model_config, encoder_config, split, run_config["dataset"]) != (
+            saved_model_config,
             checkpoint["encoders"],
             checkpoint["split"],
-            checkpoint["run_config"],
+            checkpoint["run_config"]["dataset"],
         ):
-            raise SystemExit("Resume requires the same model, encoders, dataset, split, seed and batch size.")
-        model.load_state_dict(checkpoint["model"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
+            raise SystemExit("Checkpoint initialization requires the same model, encoders, dataset and split.")
+        weights = checkpoint["model"]
+        if add_fusion:
+            # Only the new block is initialized; strict loading still checks every existing tensor.
+            initial_fusion = {
+                name: value for name, value in model.state_dict().items() if name.startswith("world.context_fusion.")
+            }
+            weights = initial_fusion | weights
+        model.load_state_dict(weights)
         stats = checkpoint["stats"]
+
+    # 先缓存原始预训练特征，后续验证只比较在线编码器，不再反复加载参考模型。
+    vision_reference = _vision_reference(encoders, val, device, options, seed) if tune_vision else None
+    if checkpoint is not None:
+        encoders.load_vision(checkpoint, with_target=tune_vision)
+    save_vision = tune_vision or (checkpoint is not None and "vision_online" in checkpoint)
+    groups = [{"params": model.parameters(), "lr": options["lr"]}]
+    if tune_vision:
+        if encoders.target_vision is None:
+            encoders.init_target()
+        encoders.vision.requires_grad_(True)
+        groups.append({"params": encoders.vision.parameters(), "lr": options["vision_lr"]})
+    optimizer = torch.optim.AdamW(groups)
+
+    # 续训恢复优化器、步数、采样和 EMA；--init-from 则从第 0 步开始。
+    step = epoch = cursor = 0
+    if args.resume is not None and checkpoint is not None:
+        if (run_config, visual_training) != (checkpoint["run_config"], checkpoint.get("visual_training")):
+            raise SystemExit("Resume requires the same seed, batch size and visual training settings.")
+        optimizer.load_state_dict(checkpoint["optimizer"])
         step, epoch, cursor = (checkpoint[key] for key in ("step", "epoch", "cursor"))
         torch.set_rng_state(checkpoint["rng"])
         if device.type == "cuda" and checkpoint["cuda_rng"] is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
+    initialized_from = str(args.init_from) if args.init_from else (checkpoint or {}).get("initialized_from")
     output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "metrics.jsonl"
     device_stats = {key: value.to(device) for key, value in stats.items()}
@@ -246,6 +328,8 @@ def main():
                     total = options["action_weight"] * losses["action"] + losses["world"]
                 total.backward()
                 optimizer.step()
+                if tune_vision:
+                    encoders.update_target(options["ema_momentum"])
                 step += 1
                 cursor += 1
                 progress.update()
@@ -255,7 +339,20 @@ def main():
 
                 # 定期验证，并通过替换临时文件保存完整的检查点。
                 if step % options["val_every"] == 0 or final:
-                    log(step, "val", **validate(model, encoders, val, device_stats, device, options, seed))
+                    log(
+                        step,
+                        "val",
+                        **validate(
+                            model,
+                            encoders,
+                            val,
+                            device_stats,
+                            device,
+                            options,
+                            seed,
+                            vision_reference=vision_reference,
+                        ),
+                    )
                     model.train()
                     pending = path.with_suffix(".tmp")
                     torch.save(
@@ -263,6 +360,14 @@ def main():
                             "model": model.state_dict(),
                             "model_config": model_config,
                             "encoders": encoder_config,
+                            **({"vision_online": encoders.vision.state_dict()} if save_vision else {}),
+                            **(
+                                {"vision_target": encoders.target_vision.state_dict()}
+                                if encoders.target_vision is not None
+                                else {}
+                            ),
+                            "visual_training": visual_training,
+                            "initialized_from": initialized_from,
                             "stats": stats,
                             "optimizer": optimizer.state_dict(),
                             "step": step,

@@ -22,11 +22,11 @@
 训练指令：
 ```bash
 uv run --locked scripts/train.py \
-    --task-index 30 31 32 33 34 35 36 37 38 39 \
-    --steps 20000 \
-    --batch-size 4 \
-    --workers 2 \
-    --output outputs/train_spatial_s20000_b4
+  --task-index 30 31 32 33 34 35 36 37 38 39 \
+  --world-context-fusion \
+  --device cuda --steps 20000 --batch-size 4 --workers 2 \
+  --lr 1e-4 --vision-lr 3e-6 --ema-momentum 0.996 \
+  --output outputs/train_spatial_jepa_wm_fusion_s20000_b4
 ```
 
 libero 任务说明：
@@ -40,7 +40,7 @@ libero 任务说明：
 测试指令：
 ```bash
 uv run --locked --extra sim scripts/eval.py \
-  --checkpoint models/wam_test/b4_1.pt \
-  --suite libero_spatial --task-id 1 --episodes 5 \
-  --video-dir outputs/wam_test/eval_smoke_b4_1
+  --checkpoint outputs/train_spatial_jepa_b4/last.pt \
+  --suite libero_spatial --episodes 5 \
+  --video-dir outputs/train_spatial_jepa_b4/eval
 ```

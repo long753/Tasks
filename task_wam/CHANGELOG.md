@@ -4,6 +4,12 @@
 
 - `scripts/eval_world.py` 在检查点的留出轨迹上比较单次采样、采样均值和复制当前，保存逐窗口误差与分相机汇总。
 - `tests/compare_world_goals.py` 用同一初始状态和动作噪声闭环对比三种子目标，输出配对成功率和双视角录像。
+- `tests/eval_action_oracle.py` 从同一仿真初始状态筛选可成功重放的示范，按操作进度对齐真实未来帧，对照 Action Expert 使用真实子目标与 WM 单次采样的闭环成功率。
+- `scripts/eval.py` 和闭环对照共用采样及环境重置；使用 `--output` 或 `--video-dir` 时保存逐回合结果和成功率汇总。
+- WM 和 Action Expert 的默认共享宽度从 256 提至 384，DiT 深度与动作预测长度不变；旧权重续训仍需原配置。
+- `tests/compare_action_experts.py` 在同一留出集上交换真实和生成的子目标，分开统计动作块前两步的平移、旋转和夹爪切换误差。
+- 训练可从已有检查点分出冻结对照和视觉全量微调实验；正值 `--vision-lr` 启用 EMA 未来目标，评估从检查点恢复微调后的在线权重。
+- `--world-context-fusion` 为 WM 增加一层条件 Transformer；可从旧检查点以零残差热启动，已微调的视觉与 EMA 权重会一起继承。
 
 ## 2026-12-07：切换到 LIBERO
 

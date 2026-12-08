@@ -109,7 +109,7 @@ def main() -> None:
         raise SystemExit("The checkpoint has no World Model.")
     model.load_state_dict(checkpoint["model"])
     model.to(device).eval()
-    encoders = Representations(**checkpoint["encoders"]).to(device).eval()
+    encoders = Representations.from_checkpoint(checkpoint, with_target=True).to(device).eval()
     stats = {name: checkpoint["stats"][name].to(device) for name in ("state_mean", "state_std")}
     torch.manual_seed(args.seed)
     rows = []
@@ -119,7 +119,7 @@ def main() -> None:
             state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
             text = encoders.text(batch["task"])
             context = world.condition(current, model.proprio(state), text)
-            target = encoders.images(batch["future_images"].to(device, non_blocking=True))
+            target = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
             draw = partial(world.sample, context, args.ode_steps)
             scores = _scores(current, target, draw, args.samples)
             windows = zip(
