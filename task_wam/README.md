@@ -40,7 +40,7 @@ libero 任务说明：
 测试指令：
 ```bash
 uv run --locked --extra sim scripts/eval.py \
-  --checkpoint outputs/train_spatial_jepa_b4/last.pt \
-  --suite libero_spatial --episodes 5 \
-  --video-dir outputs/train_spatial_jepa_b4/eval
+  --checkpoint outputs/train_libero40_jepa_wam_s80000_b16/last.pt \
+  --suite libero_10 --episodes 5 \
+  --video-dir outputs/train_libero40_jepa_wam_s80000_b16/eval/long
 ```
