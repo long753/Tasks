@@ -1,5 +1,9 @@
 # 变更记录
 
+## 2026-12-12：LIBERO-Dynamic 预检
+
+- `scripts/preflight_dynamic_configs.py` 默认对 L1 任务执行无渲染物理预检，支持物理载台，汇总通过和失败数；指定 `--camera-size` 可同时检查相机渲染。配置缺失或未匹配到任务时返回错误。
+
 ## 2026-12-08：World Model 离线评估
 
 - `scripts/eval_world.py` 在检查点的留出轨迹上比较单次采样、采样均值和复制当前，保存逐窗口误差与分相机汇总。

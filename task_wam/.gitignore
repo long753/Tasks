@@ -9,5 +9,8 @@ models/
 datasets/
 outputs/
 
+# others
+benchmark/
+
 # Agents and their logs
 .codex/
