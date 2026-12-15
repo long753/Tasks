@@ -93,7 +93,15 @@ def main() -> None:
     episode_ids = checkpoint["split"]["val"]
     if args.max_episodes is not None:
         episode_ids = episode_ids[: args.max_episodes]
-    dataset = make_world_eval_windows(root, episode_ids, horizon, args.windows_per_episode)
+    model = WAM(**config)
+    dataset = make_world_eval_windows(
+        root,
+        episode_ids,
+        horizon,
+        args.windows_per_episode,
+        history_length=model.history_length,
+        history_stride=model.history_stride,
+    )
     use_cuda = device.type == "cuda"
     loader = DataLoader(
         dataset,
@@ -103,7 +111,6 @@ def main() -> None:
         generator=torch.Generator().manual_seed(args.seed),
     )
 
-    model = WAM(**config)
     world = model.world
     if world is None:
         raise SystemExit("The checkpoint has no World Model.")
@@ -115,10 +122,21 @@ def main() -> None:
     rows = []
     with torch.inference_mode(), torch.autocast(device.type, torch.bfloat16, enabled=use_cuda):
         for batch in tqdm(loader, desc="World Model evaluation", disable=None):
-            current = encoders.images(batch["images"].to(device, non_blocking=True))
+            features = encoders.images(batch["images"].to(device, non_blocking=True))
             state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
             text = encoders.text(batch["task"])
-            context = world.condition(current, model.proprio(state), text)
+            if model.history_length > 1:
+                current = features[:, -1]
+                images, proprio = model.observe(
+                    features,
+                    state,
+                    batch["times"].to(device, non_blocking=True),
+                    batch["valid"].to(device, non_blocking=True),
+                )
+            else:
+                current = features
+                images, proprio = model.observe(features, state)
+            context = world.condition(images, proprio, text)
             target = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
             draw = partial(world.sample, context, args.ode_steps)
             scores = _scores(current, target, draw, args.samples)
@@ -153,6 +171,8 @@ def main() -> None:
         "checkpoint_step": checkpoint["step"],
         "dataset": str(root),
         "horizon": horizon,
+        "history_length": model.history_length,
+        "history_stride": model.history_stride,
         "episode_ids": episode_ids,
         "windows": len(dataset),
         "windows_per_episode": args.windows_per_episode,

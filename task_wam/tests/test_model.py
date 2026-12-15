@@ -70,3 +70,27 @@ def test_world_context_fusion_preserves_predictions_at_init_and_can_learn():
             assert grad is not None and torch.count_nonzero(grad) > 0
         optimizer.step()
         assert not torch.equal(fused.world.condition(images, fused.proprio(state), text), context)
+
+
+def test_temporal_identity_mask_and_history_gradients():
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(32)
+        model = WAM("wam", 8, 6, 3, 16, 1, 1, history_length=4)
+        images = torch.randn(2, 4, 2, 16, 8)
+        state = torch.randn(2, 4, 8)
+        times = torch.tensor([[-0.6, -0.4, -0.2, 0.0], [0.0, 0.0, 0.0, 0.0]])
+        valid = torch.tensor([[True] * 4, [False, False, False, True]])
+        visual, proprio = model.observe(images, state, times, valid)
+        torch.testing.assert_close(visual, images[:, -1])
+        torch.testing.assert_close(proprio, model.proprio(state[:, -1]))
+        assert model.temporal is not None
+        optimizer = torch.optim.SGD(model.temporal.parameters(), lr=0.1)
+        losses = model.loss(images, state, torch.randn(2, 6), torch.randn(2, 3, 7), visual.detach(), times, valid)
+        (losses["world"] + losses["action"]).backward()
+        optimizer.step()
+        images.requires_grad_()
+        state.requires_grad_()
+        visual, proprio = model.observe(images, state, times.requires_grad_(), valid)
+        for grad in torch.autograd.grad(visual.sum() + proprio.sum(), (images, state, times)):
+            assert torch.count_nonzero(grad[0, :-1]) > 0
+            assert torch.count_nonzero(grad[1, :-1]) == 0

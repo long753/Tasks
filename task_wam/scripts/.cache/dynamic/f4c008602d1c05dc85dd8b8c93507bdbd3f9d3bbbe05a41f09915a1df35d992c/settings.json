@@ -1,0 +1,28 @@
+{
+  "checkpoint": "/home/long753/projects/task/task_wam/outputs/train_temporal_spatial_s20k_ft10k_b4/dynamic/last.pt",
+  "suite": "libero_spatial",
+  "task_id": null,
+  "levels": [
+    "l1"
+  ],
+  "speeds": [
+    0.03
+  ],
+  "traj_indices": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "init_state_id": 0,
+  "seed": 42,
+  "steps": 8,
+  "replan_steps": 2,
+  "max_steps": 200,
+  "device": "cuda",
+  "save_videos": true,
+  "save_step_trace": false,
+  "latency_ms": null,
+  "sha256": "37bafee12716b25e9254aa7b7242878ea073f5ab69e831ff5aab0eaa643ad68f"
+}

@@ -16,7 +16,14 @@
 - `libero_pro`: 原始 LIBERO 数据集
 - `libero_pro2.0_eval`: 原始 LIBERO-Pro2.0-Eval 数据集
 - `libero_pro2.0_train`: 原始 LIBERO-Pro2.0-Train 数据集，后面需要转换成 LeRobot Datasets 3.0 版本
+- `libero_dynamic`：
 
+```bash
+uv run hf download rsj2003/libero-dynamic-strict-nonbenchmark-1800 \
+    --repo-type dataset \
+    --local-dir datasets/libero_dynamic \
+    --max-workers 2
+```
 
 ## 模型训练
 训练指令：
@@ -39,8 +46,32 @@ libero 任务说明：
 ## 模型测试
 测试指令：
 ```bash
-uv run --locked --extra sim scripts/eval.py \
-  --checkpoint outputs/train_libero40_jepa_wam_s80000_b16/last.pt \
-  --suite libero_10 --episodes 5 \
-  --video-dir outputs/train_libero40_jepa_wam_s80000_b16/eval/long
+uv run --locked scripts/eval/eval.py \
+  --checkpoint outputs/train_temporal_spatial_s20k_ft10k_b4/static/last.pt \
+  --suite libero_spatial --episodes 5 \
+  --video-dir outputs/train_temporal_spatial_s20k_ft10k_b4/static/eval_spatial
 ```
+
+libero-dynamic 测试：
+```bash
+uv run --locked scripts/eval/eval_dynamic.py \
+  --checkpoint models/JEPA-WAM/v1_full_s40k_b16.pt \
+  --suite libero_spatial \
+  --levels l1 \
+  --speeds 0.03 \
+  --replan-steps 2 \
+  --save-videos \
+  --output outputs/eval_libero_dynamic/v1_full/
+```
+
+## 实验项目
+**实验一： Vision Encoder 选择**
+
+
+**实验二：JEPA 的消融实验**
+
+
+**实验三：模型扩展训练**
+
+
+**实验四：libero-dynamic 测试**

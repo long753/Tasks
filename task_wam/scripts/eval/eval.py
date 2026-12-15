@@ -6,9 +6,10 @@ import json
 import os
 import random
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, redirect_stdout
 from hashlib import sha256
 from importlib.util import find_spec
+from io import StringIO
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
@@ -17,7 +18,8 @@ import numpy as np
 import torch
 
 from task_wam.flow import _euler
-from task_wam.policy import WAMPolicy, denormalize_actions, normalize_state
+from task_wam.policy import CONTROL_HZ, ObservationHistory, WAMPolicy, denormalize_actions
+from task_wam.progress import EvalProgress
 
 if TYPE_CHECKING:
     from gymnasium.spaces import Box
@@ -39,7 +41,7 @@ def configure_libero() -> None:
     os.environ.setdefault("MUJOCO_GL", "egl")
     spec = find_spec("libero")
     if spec is None or spec.submodule_search_locations is None:
-        raise SystemExit("LIBERO simulation is optional; run via uv run --extra sim scripts/eval.py ...")
+        raise SystemExit("LIBERO simulation is optional; run via uv run --extra sim scripts/eval/eval.py ...")
 
     # hf-libero otherwise prompts on first import, even in a noninteractive process.
     config = Path(os.environ.get("LIBERO_CONFIG_PATH", str(Path.home() / ".libero"))) / "config.yaml"
@@ -116,7 +118,7 @@ def run_episode(
     if video is not None:
         from imageio.v2 import get_writer
 
-        writer_context = get_writer(video, fps=20)
+        writer_context = get_writer(video, fps=CONTROL_HZ)
     with writer_context as handle:
         writer = cast("_VideoWriter | None", handle)
         if writer is not None:
@@ -171,6 +173,7 @@ def rollout_policy(
     world = model.world
     if world is None and (goal_samples != 1 or oracle_goal is not None):
         raise ValueError("Subgoal comparisons require a World Model")
+    history = ObservationHistory(policy, min(REPLAN_ACTIONS, model.action.tokens))
     action_rng, first_world_rng, extra_world_rng = (
         torch.Generator(device=policy.device).manual_seed(3 * seed + offset) for offset in range(3)
     )
@@ -190,10 +193,9 @@ def rollout_policy(
             goal = oracle_goal(observation, step)
             if goal is None:
                 raise _GoalUnavailable(step)
-        current = policy.encoders.images(images.to(policy.device))
-        proprio = model.proprio(normalize_state(state.to(policy.device), policy.stats))
+        raw, current, proprio = history.observe(images, state, step / CONTROL_HZ)
         if world is not None and goal is None:
-            goal = current
+            goal = raw
             if goal_samples:
                 context = world.condition(current, proprio, text)
                 shape = (1, world.tokens, world.channels)
@@ -266,6 +268,15 @@ def main() -> None:
     from libero.libero import benchmark
 
     suites = benchmark.get_benchmark_dict()
+
+    def make_suite(name):
+        with redirect_stdout(StringIO()) as messages:
+            suite = suites[name]()
+        for line in messages.getvalue().splitlines():
+            if not line.startswith(("[info] using task orders ", "[Warning]: datasets path ")):
+                print(line)
+        return suite
+
     if args.replay_episode is not None:
         from task_wam.data import read_episode
 
@@ -274,7 +285,7 @@ def main() -> None:
         instruction, demonstration = read_episode(args.dataset, args.replay_episode)
         matches = []
         for name in (args.suite,) if args.suite else DATASET_SUITES:
-            suite = suites[name]()
+            suite = make_suite(name)
             for task_id, task in enumerate(suite.tasks):
                 if task.language == instruction and (args.task_id is None or task_id == args.task_id):
                     matches.append((suite, task_id))
@@ -291,11 +302,12 @@ def main() -> None:
     else:
         from lerobot.processor.env_processor import LiberoProcessorStep
 
-        suite = suites[args.suite or "libero_spatial"]()
+        suite = make_suite(args.suite or "libero_spatial")
         if args.task_id is not None and args.task_id >= len(suite.tasks):
             parser.error(f"--task-id must be in [0, {len(suite.tasks) - 1}] for {suite.name}")
         task_ids = range(len(suite.tasks)) if args.task_id is None else (args.task_id,)
         max_steps = args.max_steps or TASK_SUITE_MAX_STEPS[suite.name]
+        print(f"LIBERO: 0/{len(task_ids) * args.episodes} completed; loading policy...", flush=True)
         policy = WAMPolicy.from_checkpoint(args.checkpoint, torch.device(args.device))
         processor = LiberoProcessorStep()
 
@@ -305,6 +317,8 @@ def main() -> None:
     by_task = []
     total_replans = 0
     total_replan_ms = 0.0
+    suite_label = suite.name.removeprefix("libero_")
+    progress = EvalProgress(len(task_ids) * args.episodes, "静态评测" if policy is not None else "示范回放")
     for task_id in task_ids:
         task = suite.get_task(task_id).language
         if policy is not None:
@@ -313,12 +327,15 @@ def main() -> None:
                 torch.cuda.synchronize(policy.device)
         successes = 0
         for episode in range(args.episodes):
+            progress.start_episode(f"{suite_label}/{task_id:02d}/ep{episode:02d}")
             video = None
             if args.video_dir:
                 prefix = f"replay{args.replay_episode:04d}_" if policy is None else ""
                 video = args.video_dir / f"{prefix}{suite.name}_task{task_id:03d}_episode{episode:03d}.mp4"
             seed = (args.seed + episode) % 2**32
-            with closing(make_env(suite, task_id, seed)) as env:
+            with progress.external_write_mode() if not rows else nullcontext():
+                env = make_env(suite, task_id, seed)
+            with closing(env):
                 if policy is None:
                     success, steps = run_episode(env, episode, seed, max_steps, replay_actions, video)
                     result: _RolloutResult = {
@@ -342,11 +359,8 @@ def main() -> None:
                         video=video,
                     )
             successes += result["success"]
-            replans = result["replans"]
-            elapsed_ms = result["total_replan_ms"]
-            total_replans += replans
-            total_replan_ms += elapsed_ms
-            replan_ms = f"{elapsed_ms / replans:.1f}" if replans else "n/a"
+            total_replans += result["replans"]
+            total_replan_ms += result["total_replan_ms"]
             rows.append(
                 {
                     "task_id": task_id,
@@ -357,21 +371,14 @@ def main() -> None:
                     **result,
                 }
             )
-            print(
-                f"{suite.name} task={task_id} episode={episode} success={result['success']} steps={result['steps']} "
-                f"replan_ms={replan_ms}" + (f" video={video}" if video else ""),
-                flush=True,
-            )
+            progress.finish_episode(result["success"])
         by_task.append({"task_id": task_id, "task": task, "successes": successes, "episodes": args.episodes})
 
-    successes = sum(task["successes"] for task in by_task)
+    progress.close()
+    successes = progress.successes
     mean_replan_ms = total_replan_ms / total_replans if total_replans else None
     success_rate = successes / len(rows)
-    latency = f"{mean_replan_ms:.1f}" if mean_replan_ms is not None else "n/a"
-    print(
-        f"{suite.name}: {successes}/{len(rows)} successful ({success_rate:.1%}); "
-        f"mean_replan_ms={latency} replans={total_replans}"
-    )
+    message = f"Success: {successes}/{len(rows)} ({success_rate:.1%})"
     if output := args.output or args.video_dir:
         output.mkdir(parents=True, exist_ok=True)
         with (output / "per_episode.csv").open("w", newline="") as stream:
@@ -394,7 +401,8 @@ def main() -> None:
             "by_task": by_task,
         }
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(f"Results: {output}")
+        message += f"; results: {output}"
+    print(message)
 
 
 if __name__ == "__main__":

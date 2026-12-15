@@ -9,6 +9,39 @@ from .representation import GRID_SIZE
 _IMAGE_SHAPE = (2, GRID_SIZE**2)
 
 
+class _TemporalEncoder(nn.Module):
+    """当前帧查询历史帧和自身；两个残差投影初始为零，保留单帧策略。"""
+
+    def __init__(self, vision_dim: int, width: int):
+        super().__init__()
+        self.image_input = nn.Linear(vision_dim, width)
+        self.position = nn.Parameter(torch.randn(2 * GRID_SIZE**2 + 1, width) * 0.02)
+        self.time = nn.Linear(1, width, bias=False)
+        self.norm = nn.LayerNorm(width)
+        self.attention = nn.MultiheadAttention(width, 4, batch_first=True)
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(width), nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width)
+        )
+        self.image_out = nn.Linear(width, vision_dim, bias=False)
+        self.state_out = nn.Linear(width, width, bias=False)
+        nn.init.zeros_(self.image_out.weight)
+        nn.init.zeros_(self.state_out.weight)
+
+    def forward(self, images: Tensor, proprio: Tensor, times: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
+        visual = self.image_input(images.flatten(2, 3))
+        # 每个视角的每个格点以及本体各有独立位置；时间是相对当前帧的秒数。
+        tokens = torch.cat((visual, proprio.unsqueeze(2)), dim=2)
+        tokens = tokens + self.position.to(tokens.dtype) + self.time(times.unsqueeze(-1)).unsqueeze(2)
+        memory = self.norm(tokens).flatten(1, 2)
+        n = tokens.size(2)
+        padding = (~valid).repeat_interleave(n, dim=1)
+        delta = self.attention(memory[:, -n:], memory, memory, key_padding_mask=padding, need_weights=False)[0]
+        current = tokens[:, -1] + delta
+        current = current + self.mlp(current)
+        visual_delta = self.image_out(current[:, :-1]).unflatten(1, _IMAGE_SHAPE)
+        return images[:, -1] + visual_delta, proprio[:, -1] + self.state_out(current[:, -1])
+
+
 class _VisualFlow(ConditionalFlow):
     def __init__(
         self,
@@ -71,6 +104,8 @@ class WAM(nn.Module):
         world_depth: int,
         action_depth: int,
         world_context_fusion: bool = False,
+        history_length: int = 1,
+        history_stride: int = 2,
     ):
         super().__init__()
         if mode not in ("wam", "action_only"):
@@ -90,11 +125,31 @@ class WAM(nn.Module):
             else None
         )
         self.action = _VisualFlow(horizon, 7, vision_dim, text_dim, width, action_depth, uses_subgoal=mode == "wam")
+        self.history_length = history_length
+        self.history_stride = history_stride
+        self.temporal = _TemporalEncoder(vision_dim, width) if history_length > 1 else None
+
+    def observe(
+        self, images: Tensor, state: Tensor, times: Tensor | None = None, valid: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        proprio = self.proprio(state)
+        if self.temporal is None:
+            return images, proprio
+        if times is None or valid is None:
+            raise ValueError("Temporal observation requires relative timestamps and a validity mask")
+        return self.temporal(images, proprio, times, valid)
 
     def loss(
-        self, images: Tensor, state: Tensor, text: Tensor, actions: Tensor, future: Tensor | None = None
+        self,
+        images: Tensor,
+        state: Tensor,
+        text: Tensor,
+        actions: Tensor,
+        future: Tensor | None = None,
+        times: Tensor | None = None,
+        valid: Tensor | None = None,
     ) -> dict[str, Tensor]:
-        proprio = self.proprio(state)
+        images, proprio = self.observe(images, state, times, valid)
         losses = {}
         if self.world is not None:
             if future is None:
@@ -106,22 +161,19 @@ class WAM(nn.Module):
         losses["action"] = self.action.loss(actions, self.action.condition(images, proprio, text, future))
         return losses
 
-    def _sample_future(self, images: Tensor, proprio: Tensor, text: Tensor, steps: int) -> Tensor:
+    @torch.no_grad()
+    def sample_future(self, images: Tensor, proprio: Tensor, text: Tensor, steps: int = 8) -> Tensor:
         if self.world is None:
             raise ValueError("Action-only mode has no world model")
         future = self.world.sample(self.world.condition(images, proprio, text), steps)
         return future.unflatten(1, _IMAGE_SHAPE)
 
     @torch.no_grad()
-    def sample_future(self, images: Tensor, state: Tensor, text: Tensor, steps: int = 8) -> Tensor:
-        return self._sample_future(images, self.proprio(state), text, steps)
-
-    @torch.no_grad()
     def sample_actions(
-        self, images: Tensor, state: Tensor, text: Tensor, subgoal: Tensor | None = None, steps: int = 8
+        self, images: Tensor, proprio: Tensor, text: Tensor, subgoal: Tensor | None = None, steps: int = 8
     ) -> Tensor:
         if self.world is not None and subgoal is None:
             raise ValueError("WAM action sampling requires a subgoal; call sample_future first")
         if self.world is None and subgoal is not None:
             raise ValueError("Action-only mode does not use a subgoal")
-        return self.action.sample(self.action.condition(images, self.proprio(state), text, subgoal), steps)
+        return self.action.sample(self.action.condition(images, proprio, text, subgoal), steps)

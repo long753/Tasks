@@ -148,23 +148,44 @@ def _load_episodes(
     return by_task
 
 
-def _window_observations(episode: _Episode, t: int, future: int | None) -> dict:
-    times = [float(episode.times[t])]
+def _history_offsets(length: int, stride: int) -> tuple[int, ...]:
+    if length < 1 or stride < 1:
+        raise ValueError("history_length and history_stride must be positive")
+    return tuple(range(-(length - 1) * stride, 1, stride))
+
+
+def _window_observations(episode: _Episode, t: int, future: int | None, offsets: tuple[int, ...] = (0,)) -> dict:
+    frames = [max(0, t + offset) for offset in offsets]
+    history = [float(episode.times[frame]) for frame in frames]
+    # Padding and an on-stride first observation can refer to the same video frame.
+    times = list(dict.fromkeys(history))
     if future is not None:
         times.append(float(episode.times[future]))
     views = [_decode(path, [offset + ts for ts in times]) for path, offset in episode.videos]
-    item = {"images": torch.stack([view[0] for view in views]), "state": episode.state[t], "task": episode.task}
+    if len(offsets) == 1:
+        item = {"images": torch.stack([view[0] for view in views]), "state": episode.state[t], "task": episode.task}
+    else:
+        decoded = dict(zip(times, zip(*views, strict=True), strict=True))
+        images = torch.stack([image for ts in history for image in decoded[ts]])
+        item = {
+            "images": images.unflatten(0, (len(offsets), len(views))),
+            "state": episode.state[frames],
+            "task": episode.task,
+            "times": torch.tensor([ts - history[-1] for ts in history], dtype=torch.float32),
+            "valid": torch.tensor([t + offset >= 0 for offset in offsets], dtype=torch.bool),
+        }
     if future is not None:
-        item["future_images"] = torch.stack([view[1] for view in views])
+        item["future_images"] = torch.stack([view[-1] for view in views])
     return item
 
 
 class _Windows(Dataset):
-    def __init__(self, episodes: list[_Episode], horizon: int, include_future: bool):
+    def __init__(self, episodes: list[_Episode], horizon: int, include_future: bool, offsets: tuple[int, ...]):
         self.episode_ids = tuple(episode.index for episode in episodes)
         self._episodes = episodes
         self._horizon = horizon
         self._include_future = include_future
+        self._offsets = offsets
         self._ends = list(accumulate(len(episode.times) - horizon for episode in episodes))
 
     def __len__(self) -> int:
@@ -179,14 +200,15 @@ class _Windows(Dataset):
         episode = self._episodes[slot]
         t = index - (self._ends[slot - 1] if slot else 0)
         end = t + self._horizon
-        item = _window_observations(episode, t, end if self._include_future else None)
+        item = _window_observations(episode, t, end if self._include_future else None, self._offsets)
         item["actions"] = cast(Tensor, episode.actions)[t:end]
         return item
 
 
 class _WorldEvalWindows(Dataset):
-    def __init__(self, episodes: list[_Episode], horizon: int, windows_per_episode: int):
+    def __init__(self, episodes: list[_Episode], horizon: int, windows_per_episode: int, offsets: tuple[int, ...]):
         self._horizon = horizon
+        self._offsets = offsets
         self._windows: list[tuple[_Episode, int]] = []
         for episode in episodes:
             last = len(episode.times) - horizon - 1
@@ -200,7 +222,7 @@ class _WorldEvalWindows(Dataset):
 
     def __getitem__(self, index: int) -> dict:
         episode, t = self._windows[index]
-        item = _window_observations(episode, t, t + self._horizon)
+        item = _window_observations(episode, t, t + self._horizon, self._offsets)
         item.update(episode_index=episode.index, frame_index=t)
         return item
 
@@ -229,10 +251,14 @@ def make_datasets(
     val_fraction: float,
     task_indices: list[int] | None = None,
     include_future: bool = True,
+    *,
+    history_length: int = 1,
+    history_stride: int = 2,
 ) -> tuple[_Windows, _Windows, dict[str, Tensor]]:
     """Split usable episodes within each task and compute moments from train frames only."""
     if horizon < 1 or not 0 <= val_fraction < 1:
         raise ValueError("horizon must be positive and val_fraction must be in [0, 1)")
+    offsets = _history_offsets(history_length, history_stride)
     root = Path(root)
     info, rows = _layout(root, video=True)
     tasks = _task_names(root)
@@ -255,13 +281,20 @@ def make_datasets(
     state_mean, state_std = _moments(episode.state for episode in train)
     action_mean, action_std = _moments(cast(Tensor, episode.actions) for episode in train)
     stats = {"state_mean": state_mean, "state_std": state_std, "action_mean": action_mean, "action_std": action_std}
-    return _Windows(train, horizon, include_future), _Windows(val, horizon, include_future), stats
+    return _Windows(train, horizon, include_future, offsets), _Windows(val, horizon, include_future, offsets), stats
 
 
 def make_world_eval_windows(
-    root: str | Path, episode_ids: list[int], horizon: int, windows_per_episode: int
+    root: str | Path,
+    episode_ids: list[int],
+    horizon: int,
+    windows_per_episode: int,
+    *,
+    history_length: int = 1,
+    history_stride: int = 2,
 ) -> _WorldEvalWindows:
     """Read only the recorded held-out episodes and select fixed observation windows."""
+    offsets = _history_offsets(history_length, history_stride)
     root = Path(root)
     info, rows = _layout(root, video=True, episode_ids=episode_ids)
     rows = [row for row in rows if row["dataset_to_index"] - row["dataset_from_index"] > horizon]
@@ -269,7 +302,7 @@ def make_world_eval_windows(
         raise ValueError("Dataset must contain every selected validation episode with a complete future window")
     by_task = _load_episodes(root, info, rows, _task_names(root), None, include_actions=False)
     episodes = sorted(chain.from_iterable(by_task.values()), key=lambda episode: episode.index)
-    return _WorldEvalWindows(episodes, horizon, windows_per_episode)
+    return _WorldEvalWindows(episodes, horizon, windows_per_episode, offsets)
 
 
 def read_episode(root: str | Path, episode: int) -> tuple[str, np.ndarray]:

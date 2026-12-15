@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from scripts.eval import REPLAN_ACTIONS
-from task_wam.data import _Episode, _layout, _load_episodes, _task_names, _window_observations
+from task_wam.data import _Episode, _history_offsets, _layout, _load_episodes, _task_names, _window_observations
 from task_wam.flow import _euler
 from task_wam.model import WAM
 from task_wam.policy import denormalize_actions, normalize_state
@@ -38,8 +38,9 @@ def _selection(actions: Tensor, horizon: int, regular_per_episode: int) -> tuple
 
 
 class _ActionWindows(Dataset):
-    def __init__(self, episodes: list[_Episode], horizon: int, regular_per_episode: int):
+    def __init__(self, episodes: list[_Episode], horizon: int, regular_per_episode: int, offsets: tuple[int, ...]):
         self.horizon = horizon
+        self.offsets = offsets
         self.windows: list[tuple[_Episode, int, bool, Tensor]] = []
         for episode in episodes:
             starts, regular, switches = _selection(cast(Tensor, episode.actions), horizon, regular_per_episode)
@@ -50,7 +51,7 @@ class _ActionWindows(Dataset):
 
     def __getitem__(self, index: int) -> dict:
         episode, start, regular, switches = self.windows[index]
-        item = _window_observations(episode, start, start + self.horizon)
+        item = _window_observations(episode, start, start + self.horizon, self.offsets)
         end = start + REPLAN_ACTIONS
         item.update(
             episode_index=episode.index,
@@ -132,16 +133,9 @@ def main() -> None:
     episodes = sorted(chain.from_iterable(by_task.values()), key=lambda ep: ep.index)
     if [ep.index for ep in episodes] != sorted(episode_ids) or not episodes:
         raise SystemExit("The dataset must contain the selected held-out episodes.")
-    dataset = _ActionWindows(episodes, horizon, args.windows_per_episode)
-    device = torch.device(args.device)
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        num_workers=args.workers,
-        pin_memory=device.type == "cuda",
-        generator=torch.Generator().manual_seed(args.seed),
-    )
     models = {}
+    device = torch.device(args.device)
+    histories = {}
     for key, checkpoint in checkpoints.items():
         model = WAM(**checkpoint["model_config"])
         world = model.world
@@ -149,6 +143,23 @@ def main() -> None:
             raise SystemExit("Both checkpoints must contain a World Model.")
         model.load_state_dict(checkpoint["model"])
         models[key] = (model.to(device).eval(), world)
+        histories[key] = _history_offsets(model.history_length, model.history_stride)
+    # Decode the union once, even for paired checkpoints with different temporal strides.
+    offsets = tuple(sorted(set(chain.from_iterable(histories.values()))))
+    selections = {
+        key: slice(-len(history), None)
+        if history == offsets[-len(history) :]
+        else torch.tensor([offsets.index(t) for t in history], device=device)
+        for key, history in histories.items()
+    }
+    dataset = _ActionWindows(episodes, horizon, args.windows_per_episode, offsets)
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        num_workers=args.workers,
+        pin_memory=device.type == "cuda",
+        generator=torch.Generator().manual_seed(args.seed),
+    )
     crossed_goals = baseline["encoders"] == checkpoints["candidate"]["encoders"] and all(
         "vision_online" not in checkpoint for checkpoint in checkpoints.values()
     )
@@ -166,26 +177,34 @@ def main() -> None:
     for batch in tqdm(loader, desc="Paired first-two-action evaluation", disable=None):
         images = batch["images"].to(device, non_blocking=True)
         future_images = batch["future_images"].to(device, non_blocking=True)
-        features = {
-            key: (
-                encoder.images(images),
+        state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
+        if len(offsets) == 1:
+            images = images.unsqueeze(1)
+            state = state.unsqueeze(1)
+        metadata = {name: batch[name].to(device, non_blocking=True) for name in ("times", "valid") if name in batch}
+        features = {}
+        for key, encoder in encoders.items():
+            pixels = images if crossed_goals else images[:, selections[key]]
+            features[key] = (
+                encoder.images(pixels),
                 encoder.future_images(future_images),
                 torch.stack([text_by_task[key][task] for task in batch["task"]]),
             )
-            for key, encoder in encoders.items()
-        }
-        if crossed_goals:
-            features["candidate"] = features["baseline"]
-        state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
         target = batch["actions"].to(device, non_blocking=True).clamp(-1, 1)
-        proprio = {key: model.proprio(state) for key, (model, _) in models.items()}
-        context = {
-            key: world.condition(features[key][0], proprio[key], features[key][2]) for key, (_, world) in models.items()
-        }
-        true_context = {
-            key: model.action.condition(features[key][0], proprio[key], features[key][2], features[key][1])
-            for key, (model, _) in models.items()
-        }
+        observations, context, true_context = {}, {}, {}
+        for key, (model, world) in models.items():
+            tokens, future, text = features["baseline" if crossed_goals else key]
+            if model.history_length == 1:
+                current, proprio = model.observe(tokens[:, -1], state[:, -1])
+            else:
+                selection = selections[key]
+                history = tokens[:, selection] if crossed_goals else tokens
+                current, proprio = model.observe(
+                    history, state[:, selection], metadata["times"][:, selection], metadata["valid"][:, selection]
+                )
+            observations[key] = current, proprio, future, text
+            context[key] = world.condition(current, proprio, text)
+            true_context[key] = model.action.condition(current, proprio, text, future)
         labels = list(
             zip(
                 batch["episode_index"].tolist(),
@@ -202,11 +221,11 @@ def main() -> None:
             world_noise = torch.randn(features["baseline"][1].flatten(1, 2).shape, device=device, generator=world_rng)
             action_noise = torch.randn((len(target), horizon, 7), device=device, generator=action_rng)
             generated = {
-                f"wm_{key}": _euler(world, world_noise, context[key], args.ode_steps).reshape_as(features[key][1])
+                f"wm_{key}": _euler(world, world_noise, context[key], args.ode_steps).reshape_as(observations[key][2])
                 for key, (_, world) in models.items()
             }
             for key, (model, _) in models.items():
-                current, future, text = features[key]
+                current, proprio, future, text = observations[key]
                 goal_names = ("true", *generated) if crossed_goals else ("true", f"wm_{key}")
                 for goal_name in goal_names:
                     if goal_name == "true":
@@ -215,7 +234,7 @@ def main() -> None:
                     else:
                         goal = generated[goal_name]
                         goal_mse = (goal - future).square().flatten(1).mean(dim=-1)
-                        action_context = model.action.condition(current, proprio[key], text, goal)
+                        action_context = model.action.condition(current, proprio, text, goal)
                     chunk = _euler(model.action, action_noise, action_context, args.ode_steps)
                     prediction = denormalize_actions(chunk[:, :REPLAN_ACTIONS], stats).clamp_(-1, 1)
                     scores.append(_step_scores(prediction, target, goal_mse))

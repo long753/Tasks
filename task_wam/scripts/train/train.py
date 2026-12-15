@@ -28,14 +28,19 @@ class _ModelConfig(TypedDict):
     world_depth: int
     action_depth: int
     world_context_fusion: bool
+    history_length: int
+    history_stride: int
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config/train.yaml"))
+    parser.add_argument("--dataset", help="Override the dataset directory in the training config")
     parser.add_argument("--task-index", type=int, nargs="+", help="Select dataset task indices (default: all tasks)")
     parser.add_argument("--vision-model", help="Hugging Face ID or local pretrained checkpoint directory")
     parser.add_argument("--world-context-fusion", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--history-length", type=int, help="Frames including current; 1 disables temporal fusion")
+    parser.add_argument("--history-stride", type=int)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path, help="Restore all training state")
     source.add_argument("--init-from", type=Path, help="Start a new run with checkpoint weights and a new optimizer")
@@ -43,10 +48,12 @@ def parse_args():
     parser.add_argument("--output")
     for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps"):
         parser.add_argument(f"--{name}", type=int)
-    for name in ("lr", "vision-lr", "ema-momentum"):
+    for name in ("lr", "temporal-lr", "vision-lr", "ema-momentum"):
         parser.add_argument(f"--{name}", type=float)
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())
+    if args.dataset is not None:
+        config["dataset"] = args.dataset
     for name in (
         "device",
         "output",
@@ -56,6 +63,7 @@ def parse_args():
         "val_batches",
         "ode_steps",
         "lr",
+        "temporal_lr",
         "vision_lr",
         "ema_momentum",
     ):
@@ -63,10 +71,18 @@ def parse_args():
             config["training"][name] = value
     if args.vision_model is not None:
         config["encoders"]["vision_model"] = args.vision_model
-    if args.world_context_fusion is not None:
-        config["model"]["world_context_fusion"] = args.world_context_fusion
+    for key in ("world_context_fusion", "history_length", "history_stride"):
+        if (value := getattr(args, key)) is not None:
+            config["model"][key] = value
+    config["model"].setdefault("history_length", 1)
+    config["model"].setdefault("history_stride", 2)
+    if min(config["model"]["history_length"], config["model"]["history_stride"]) < 1:
+        parser.error("history length and stride must be positive")
     options = config["training"]
     options.setdefault("vision_lr", 0.0)
+    options.setdefault("temporal_lr", options["lr"])
+    if options["temporal_lr"] <= 0:
+        parser.error("--temporal-lr must be positive")
     options.setdefault("ema_momentum", 0.996)
     if not (options["lr"] > 0 and options["vision_lr"] >= 0 and 0 < options["ema_momentum"] < 1):
         parser.error("--lr must be positive, --vision-lr nonnegative and --ema-momentum in (0, 1)")
@@ -92,11 +108,15 @@ def batches(dataset, options, device, seed, *, cursor=0):
 
 def encode(batch, encoders, stats, device):
     images = encoders.images(batch["images"].to(device, non_blocking=True))
+    times = valid = None
+    if "times" in batch:
+        times = batch["times"].to(device, non_blocking=True)
+        valid = batch["valid"].to(device, non_blocking=True)
     state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
     text = encoders.text(batch["task"])
     actions = normalize_actions(batch["actions"].to(device, non_blocking=True), stats)
     future = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
-    return images, state, text, actions, future
+    return images, state, text, actions, future, times, valid
 
 
 @torch.no_grad()
@@ -105,7 +125,7 @@ def _vision_reference(encoders, dataset, device, options, seed):
     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
         return torch.cat(
             [
-                encoders.images(batch["images"].to(device, non_blocking=True))
+                encoders.images((batch["images"][:, -1] if "times" in batch else batch["images"]).to(device))
                 for batch in islice(loader, options["val_batches"])
             ]
         )
@@ -125,19 +145,21 @@ def validate(model, encoders, dataset, stats, device, options, seed, *, vision_r
             with torch.cuda.device(device):
                 torch.cuda.manual_seed(seed)
         for batch in islice(loader, options["val_batches"]):
-            images, state, text, actions, future = encode(batch, encoders, stats, device)
+            images, state, text, actions, future, times, valid = encode(batch, encoders, stats, device)
+            current = images[:, -1] if times is not None else images
             if vision_reference is not None:
-                visual_features.append(images)
-            prediction = model.sample_future(images, state, text, steps)
+                visual_features.append(current)
+            images, proprio = model.observe(images, state, times, valid)
+            prediction = model.sample_future(images, proprio, text, steps)
             values = {
                 "world_sample_mse": F.mse_loss(prediction.float(), future.float()),
-                "copy_current_mse": F.mse_loss(images.float(), future.float()),
+                "copy_current_mse": F.mse_loss(current.float(), future.float()),
             }
             if len(actions) > 1:
                 with torch.random.fork_rng(devices):
-                    shuffled = model.sample_actions(images, state, text, future.roll(1, dims=0), steps)
+                    shuffled = model.sample_actions(images, proprio, text, future.roll(1, dims=0), steps)
                 values["shuffled_goal_action_mse"] = F.mse_loss(shuffled.float(), actions)
-            sampled = model.sample_actions(images, state, text, future, steps)
+            sampled = model.sample_actions(images, proprio, text, future, steps)
             values["teacher_goal_action_mse"] = F.mse_loss(sampled.float(), actions)
             for name, value in values.items():
                 count = len(actions)
@@ -214,6 +236,8 @@ def main():
         seed,
         config["val_fraction"],
         task_indices=args.task_index,
+        history_length=model_options["history_length"],
+        history_stride=model_options["history_stride"],
     )
     if not len(val):
         raise SystemExit("No held-out windows; reserve at least one validation episode.")
@@ -230,6 +254,8 @@ def main():
         "world_depth": model_options["world_depth"],
         "action_depth": model_options["action_depth"],
         "world_context_fusion": model_options.get("world_context_fusion", False),
+        "history_length": model_options["history_length"],
+        "history_stride": model_options["history_stride"],
     }
     model = WAM(**model_config).to(device)
     tune_vision = options["vision_lr"] > 0
@@ -239,42 +265,48 @@ def main():
     source = args.resume or args.init_from
     checkpoint = torch.load(source, map_location="cpu", weights_only=True, mmap=True) if source else None
     if checkpoint is not None:
-        saved_model_config = {"world_context_fusion": False, **checkpoint["model_config"]}
-        add_fusion = (
-            args.init_from is not None
-            and model_config["world_context_fusion"]
-            and not saved_model_config["world_context_fusion"]
-        )
-        if add_fusion:
-            saved_model_config["world_context_fusion"] = True
-        if (model_config, encoder_config, split, run_config["dataset"]) != (
-            saved_model_config,
-            checkpoint["encoders"],
-            checkpoint["split"],
-            checkpoint["run_config"]["dataset"],
-        ):
-            raise SystemExit("Checkpoint initialization requires the same model, encoders, dataset and split.")
+        saved_model_config = {
+            "world_context_fusion": False,
+            "history_length": 1,
+            "history_stride": 2,
+            **checkpoint["model_config"],
+        }
+        added = []
+        if args.init_from is not None:
+            if model_config["world_context_fusion"] and not saved_model_config["world_context_fusion"]:
+                saved_model_config["world_context_fusion"] = True
+                added.append("world.context_fusion.")
+            if model.temporal is not None and saved_model_config["history_length"] == 1:
+                saved_model_config.update(history_length=model.history_length, history_stride=model.history_stride)
+                added.append("temporal.")
+        if (model_config, encoder_config) != (saved_model_config, checkpoint["encoders"]):
+            raise SystemExit("Checkpoint initialization requires matching model and encoders.")
+        same_dataset = run_config["dataset"] == checkpoint["run_config"]["dataset"]
+        if args.resume is not None and (not same_dataset or split != checkpoint["split"]):
+            raise SystemExit("Resume requires the original dataset and episode split.")
         weights = checkpoint["model"]
-        if add_fusion:
-            # Only the new block is initialized; strict loading still checks every existing tensor.
-            initial_fusion = {
-                name: value for name, value in model.state_dict().items() if name.startswith("world.context_fusion.")
-            }
-            weights = initial_fusion | weights
+        if added:
+            initial = {name: value for name, value in model.state_dict().items() if name.startswith(tuple(added))}
+            weights = initial | weights
         model.load_state_dict(weights)
-        stats = checkpoint["stats"]
+        # 跨数据集微调保留新训练集的状态和动作统计量，不沿用静态分布。
+        if same_dataset and split == checkpoint["split"]:
+            stats = checkpoint["stats"]
 
     # 先缓存原始预训练特征，后续验证只比较在线编码器，不再反复加载参考模型。
     vision_reference = _vision_reference(encoders, val, device, options, seed) if tune_vision else None
     if checkpoint is not None:
         encoders.load_vision(checkpoint, with_target=tune_vision)
     save_vision = tune_vision or (checkpoint is not None and "vision_online" in checkpoint)
-    groups = [{"params": model.parameters(), "lr": options["lr"]}]
+    base = [p for name, p in model.named_parameters() if not name.startswith("temporal.")]
+    groups = [{"params": base, "lr": options["lr"]}]
+    if model.temporal is not None:
+        groups.append({"params": list(model.temporal.parameters()), "lr": options["temporal_lr"]})
     if tune_vision:
         if encoders.target_vision is None:
             encoders.init_target()
         encoders.vision.requires_grad_(True)
-        groups.append({"params": encoders.vision.parameters(), "lr": options["vision_lr"]})
+        groups.append({"params": list(encoders.vision.parameters()), "lr": options["vision_lr"]})
     optimizer = torch.optim.AdamW(groups)
 
     # 续训恢复优化器、步数、采样和 EMA；--init-from 则从第 0 步开始。

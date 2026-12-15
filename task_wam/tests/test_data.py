@@ -18,12 +18,16 @@ def test_episode_split_and_window_alignment(tmp_path, monkeypatch):
     frame_file = tmp_path / "data/chunk-000/file-000.parquet"
     episode_file.parent.mkdir(parents=True)
     frame_file.parent.mkdir(parents=True)
-    (meta / "info.json").write_text(json.dumps({
-        "codebase_version": "v3.0",
-        "features": {},
-        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
-        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
-    }))
+    (meta / "info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v3.0",
+                "features": {},
+                "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+                "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+            }
+        )
+    )
     pd.DataFrame({"task_index": list(tasks)}, index=list(tasks.values())).to_parquet(meta / "tasks.parquet")
 
     rows, episode_ids, task_ids, timestamps = [], [], [], []
@@ -50,19 +54,24 @@ def test_episode_split_and_window_alignment(tmp_path, monkeypatch):
     states = frame_numbers * torch.arange(8)
     actions = -frame_numbers * torch.arange(1, 8)
     pq.write_table(pa.Table.from_pylist(rows), episode_file)
-    pq.write_table(pa.table({
-        "index": list(range(len(episode_ids))),
-        "episode_index": episode_ids,
-        "task_index": task_ids,
-        "timestamp": timestamps,
-        "observation.state": states.tolist(),
-        "action": actions.tolist(),
-    }), frame_file)
+    pq.write_table(
+        pa.table(
+            {
+                "index": list(range(len(episode_ids))),
+                "episode_index": episode_ids,
+                "task_index": task_ids,
+                "timestamp": timestamps,
+                "observation.state": states.tolist(),
+                "action": actions.tolist(),
+            }
+        ),
+        frame_file,
+    )
 
     task, replay = data.read_episode(tmp_path, 4)
     assert task == tasks[9]
     assert replay.dtype == np.float32
-    np.testing.assert_array_equal(replay, actions[starts[4]:starts[4] + 3].numpy())
+    np.testing.assert_array_equal(replay, actions[starts[4] : starts[4] + 3].numpy())
 
     def decode_pixels(_path, times):
         return [torch.full((3, 2, 2), round(time * 10), dtype=torch.uint8) for time in times]
@@ -72,8 +81,14 @@ def test_episode_split_and_window_alignment(tmp_path, monkeypatch):
     assert set(train.episode_ids).isdisjoint(val.episode_ids)
     assert set(train.episode_ids) | set(val.episode_ids) == set(range(1, len(specs)))
     assert sorted(specs[episode][0] for episode in val.episode_ids) == [4, 9]
-    again, again_val, _ = data.make_datasets(tmp_path, 2, 17, 1 / 3)
+    again, again_val, _ = data.make_datasets(tmp_path, 2, 17, 1 / 3, history_length=4)
     assert (again.episode_ids, again_val.episode_ids) == (train.episode_ids, val.episode_ids)
+    for dataset in (again, again_val):
+        first = dataset[0]
+        start = starts[dataset.episode_ids[0]]
+        torch.testing.assert_close(first["state"], states[start].expand(4, -1))
+        torch.testing.assert_close(first["valid"], torch.tensor([False, False, False, True]))
+        torch.testing.assert_close(first["actions"], actions[start : start + 2])
 
     train_frames = [frame for e in train.episode_ids for frame in range(starts[e], starts[e] + specs[e][1])]
     for name, values in (("state", states), ("action", actions)):
@@ -89,9 +104,11 @@ def test_episode_split_and_window_alignment(tmp_path, monkeypatch):
                 item = dataset[sample]
                 assert item["task"] == tasks[task_index]
                 torch.testing.assert_close(item["state"], states[start])
-                torch.testing.assert_close(item["actions"], actions[start:start + 2])
+                torch.testing.assert_close(item["actions"], actions[start : start + 2])
                 for key, frame in (("images", start), ("future_images", start + 2)):
-                    torch.testing.assert_close(item[key][:, 0, 0, 0], torch.tensor([frame, frame + 80], dtype=torch.uint8))
+                    torch.testing.assert_close(
+                        item[key][:, 0, 0, 0], torch.tensor([frame, frame + 80], dtype=torch.uint8)
+                    )
                 sample += 1
         assert sample == len(dataset)
 
@@ -109,3 +126,38 @@ def test_episode_split_and_window_alignment(tmp_path, monkeypatch):
     assert last_window["images"][0, 0, 0, 0].item() == frame
     assert last_window["future_images"][0, 0, 0, 0].item() == frame + 1
     assert "actions" not in last_window
+
+    temporal = data.make_world_eval_windows(tmp_path, [3], 1, 4, history_length=3, history_stride=1)[1]
+    torch.testing.assert_close(temporal["state"], states[frame - 2 : frame + 1])
+    torch.testing.assert_close(temporal["times"], torch.tensor([-0.2, -0.1, 0.0]))
+    torch.testing.assert_close(temporal["future_images"], last_window["future_images"])
+
+
+def test_history_padding_uses_episode_start_and_recorded_times(tmp_path, monkeypatch):
+    episode = data._Episode(
+        index=7,
+        task="pick up the mug",
+        state=torch.arange(40, dtype=torch.float32).reshape(5, 8),
+        actions=None,
+        times=np.array([0.0, 0.08, 0.19, 0.31, 0.43]),
+        videos=((tmp_path / "main.mp4", 1.0), (tmp_path / "wrist.mp4", 2.0)),
+    )
+
+    def decode_pixels(_path, times):
+        assert times == sorted(set(times))
+        return [torch.full((3, 2, 2), round(ts * 100), dtype=torch.uint8) for ts in times]
+
+    monkeypatch.setattr(data, "_decode", decode_pixels)
+    offsets = data._history_offsets(4, 2)
+    item = data._window_observations(episode, 3, 4, offsets)
+    assert item["images"].shape == (4, 2, 3, 2, 2)
+    assert item["images"][:, :, 0, 0, 0].tolist() == [[100, 200], [100, 200], [108, 208], [131, 231]]
+    assert item["future_images"][:, 0, 0, 0].tolist() == [143, 243]
+    torch.testing.assert_close(item["state"], episode.state[[0, 0, 1, 3]])
+    torch.testing.assert_close(item["times"], torch.tensor([-0.31, -0.31, -0.23, 0.0]))
+    torch.testing.assert_close(item["valid"], torch.tensor([False, False, True, True]))
+
+    aligned = data._window_observations(episode, 2, None, offsets)
+    assert "future_images" not in aligned
+    torch.testing.assert_close(aligned["state"], episode.state[[0, 0, 0, 2]])
+    torch.testing.assert_close(aligned["valid"], torch.tensor([False, False, True, True]))

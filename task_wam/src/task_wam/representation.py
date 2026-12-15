@@ -72,7 +72,7 @@ class Representations(nn.Module):
         return super().train(False)
 
     def images(self, pixels: Tensor) -> Tensor:
-        """Encode uint8 RGB [B, 2, 3, H, W] as [B, 2, 16, D]."""
+        """Encode [B, (K,), 2, 3, H, W] as [B, (K,), 2, 16, D]."""
         return self._images(pixels, self.vision)
 
     @torch.no_grad()
@@ -81,7 +81,7 @@ class Representations(nn.Module):
 
     def _images(self, pixels: Tensor, vision: "PreTrainedModel") -> Tensor:
         values = self.processor(
-            pixels.flatten(0, 1), input_data_format="channels_first", return_tensors="pt", device=vision.device
+            pixels.flatten(0, -4), input_data_format="channels_first", return_tensors="pt", device=vision.device
         )["pixel_values"]
         height = values.size(-2) // self.patch_size[0]
         width = values.size(-1) // self.patch_size[1]
@@ -93,7 +93,7 @@ class Representations(nn.Module):
             if self.projection is not None:
                 patches = patches @ self.projection.float()
             patches = F.normalize(patches, dim=-1).mul_(math.sqrt(self.image_dim))
-        return patches.unflatten(0, pixels.shape[:2])
+        return patches.unflatten(0, pixels.shape[:-3])
 
     @torch.no_grad()
     def text(self, tasks: list[str]) -> Tensor:

@@ -1,5 +1,28 @@
 # 变更记录
 
+## 2026-12-15：静态评测
+
+- 静态评测与示范回放使用和动态评测一致的总进度条，显示当前任务、回合、累计成功率和预计剩余时间。
+
+## 2026-12-15：Spatial 两阶段训练
+
+- `bash scripts/train/train_spatial.sh` 先训练静态 Spatial 20k 步，再迁移权重到动态 Spatial 微调 10k 步。两阶段独立保存、支持续训；切换数据集时使用目标训练集的归一化统计量。
+
+## 2026-12-15：动态示范数据
+
+- `uv run scripts/prepare_dynamic.py` 将 `pi05_raw` 整理为项目可读的 `datasets/lerobot_libero_dynamic`，按指令匹配静态任务编号，核对评测 ID 和双视角帧数。视频使用相对链接，需保留原始目录。
+
+## 2026-12-15：历史观测
+
+- 训练默认使用当前及前三次双视角观测和本体状态（`--history-length 4 --history-stride 2`），`--temporal-lr` 单独设置时序模块学习率。用 `--init-from` 从单帧模型微调，`--history-length 1` 保留单帧训练。
+- 静态和动态评测按回合缓存历史特征，旧检查点仍按单帧推理。
+
+## 2026-12-15：LIBERO-Dynamic 评测
+
+- `scripts/eval_dynamic.py` 用 `libero-dynamic` 环境（需 `openpi-client`）同步评测指定检查点，自动标定时延，支持按速度、运动类型与任务筛选，逐回合续测并保存成功率、物理诊断和可选双视角视频。
+- 动态评测终端显示跨任务、速度的总进度条、累计成功率和预计剩余时间，续测时计入已完成回合。
+- 动态评测每回合更新汇总、CSV、成功率图和可选的 `videos/`、`traces/`，临时文件保存在项目缓存中。中断后用原命令续测。
+
 ## 2026-12-12：LIBERO-Dynamic 预检
 
 - `scripts/preflight_dynamic_configs.py` 默认对 L1 任务执行无渲染物理预检，支持物理载台，汇总通过和失败数；指定 `--camera-size` 可同时检查相机渲染。配置缺失或未匹配到任务时返回错误。

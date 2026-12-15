@@ -1,5 +1,6 @@
 """Checkpoint inference with the same raw state and action statistics as training."""
 
+from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -8,6 +9,8 @@ from torch import Tensor
 
 from task_wam.model import WAM
 from task_wam.representation import Representations
+
+CONTROL_HZ = 20
 
 
 def normalize_state(state: Tensor, stats: Mapping[str, Tensor]) -> Tensor:
@@ -40,3 +43,45 @@ class WAMPolicy:
     @torch.inference_mode()
     def encode_task(self, task: str) -> Tensor:
         return self.encoders.text([task])
+
+    def history_interval(self, replan_steps: int) -> int:
+        """Number of policy requests between consecutive history frames."""
+        if not 1 <= replan_steps <= self.model.action.tokens:
+            raise ValueError(f"--replan-steps must be between 1 and checkpoint horizon {self.model.action.tokens}")
+        if self.model.history_length == 1:
+            return 1
+        stride = self.model.history_stride
+        if stride % replan_steps:
+            raise ValueError(f"--replan-steps ({replan_steps}) must divide checkpoint history_stride ({stride})")
+        return stride // replan_steps
+
+
+class ObservationHistory:
+    """One episode's cached dual-view features, normalized states and simulation times."""
+
+    def __init__(self, policy: WAMPolicy, replan_steps: int):
+        self.policy = policy
+        self.interval = policy.history_interval(replan_steps)
+        self.length = policy.model.history_length
+        self.frames: deque[tuple[Tensor, Tensor, float]] = deque(maxlen=1 + (self.length - 1) * self.interval)
+
+    def observe(self, pixels: Tensor, state: Tensor, seconds: float) -> tuple[Tensor, Tensor, Tensor]:
+        """Return raw current features for the copy baseline and shared world/action conditions."""
+        policy = self.policy
+        raw = policy.encoders.images(pixels.to(policy.device))
+        state = normalize_state(state.to(policy.device), policy.stats)
+        if self.length == 1:
+            return raw, *policy.model.observe(raw, state)
+
+        self.frames.append((raw, state, seconds))
+        end = len(self.frames)
+        indices = range(end - 1 - (self.length - 1) * self.interval, end, self.interval)
+        window = [self.frames[max(0, i)] for i in indices]
+        images = torch.stack([frame[0] for frame in window], dim=1)
+        states = torch.stack([frame[1] for frame in window], dim=1)
+        times = torch.tensor([[t - seconds for _, _, t in window]], dtype=torch.float32)
+        valid = torch.tensor([[i >= 0 for i in indices]])
+        current, proprio = policy.model.observe(
+            images, states, times.to(policy.device, non_blocking=True), valid.to(policy.device, non_blocking=True)
+        )
+        return raw, current, proprio
