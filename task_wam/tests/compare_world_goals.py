@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from scripts.eval import DATASET_SUITES, REPLAN_ACTIONS, configure_libero, make_env, rollout_policy
+from scripts.eval.eval import DATASET_SUITES, REPLAN_ACTIONS, configure_libero, make_env, rollout_policy
 from task_wam.policy import WAMPolicy
 
 MODES = ("single", "mean", "copy_current")
@@ -138,7 +138,7 @@ def main() -> None:
         "seed": args.seed,
         "ode_steps": args.steps,
         "max_steps": budget,
-        "replan_actions": REPLAN_ACTIONS,
+        "replan_actions": min(REPLAN_ACTIONS, policy.control_horizon),
         "goal_samples": goal_counts,
         **_summarize(table),
     }

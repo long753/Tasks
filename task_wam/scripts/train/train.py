@@ -14,6 +14,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from task_wam.data import make_datasets
+from task_wam.flow import masked_mse
 from task_wam.model import WAM
 from task_wam.policy import normalize_actions, normalize_state
 from task_wam.representation import Representations
@@ -28,6 +29,8 @@ class _ModelConfig(TypedDict):
     world_depth: int
     action_depth: int
     world_context_fusion: bool
+    shared_fusion: bool
+    action_hz: int | None
     history_length: int
     history_stride: int
 
@@ -40,7 +43,7 @@ def parse_args():
     parser.add_argument("--vision-model", help="Hugging Face ID or local pretrained checkpoint directory")
     parser.add_argument("--world-context-fusion", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--history-length", type=int, help="Frames including current; 1 disables temporal fusion")
-    parser.add_argument("--history-stride", type=int)
+    parser.add_argument("--history-stride", type=int, help="History spacing in 20 Hz control ticks")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", type=Path, help="Restore all training state")
     source.add_argument("--init-from", type=Path, help="Start a new run with checkpoint weights and a new optimizer")
@@ -74,6 +77,8 @@ def parse_args():
     for key in ("world_context_fusion", "history_length", "history_stride"):
         if (value := getattr(args, key)) is not None:
             config["model"][key] = value
+    if args.world_context_fusion is False:
+        config["model"]["shared_fusion"] = False
     config["model"].setdefault("history_length", 1)
     config["model"].setdefault("history_stride", 2)
     if min(config["model"]["history_length"], config["model"]["history_stride"]) < 1:
@@ -116,7 +121,8 @@ def encode(batch, encoders, stats, device):
     text = encoders.text(batch["task"])
     actions = normalize_actions(batch["actions"].to(device, non_blocking=True), stats)
     future = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
-    return images, state, text, actions, future, times, valid
+    action_valid = batch["action_valid"].to(device, non_blocking=True)
+    return images, state, text, actions, future, times, valid, action_valid
 
 
 @torch.no_grad()
@@ -145,22 +151,25 @@ def validate(model, encoders, dataset, stats, device, options, seed, *, vision_r
             with torch.cuda.device(device):
                 torch.cuda.manual_seed(seed)
         for batch in islice(loader, options["val_batches"]):
-            images, state, text, actions, future, times, valid = encode(batch, encoders, stats, device)
+            images, state, text, actions, future, times, valid, action_valid = encode(batch, encoders, stats, device)
             current = images[:, -1] if times is not None else images
             if vision_reference is not None:
                 visual_features.append(current)
             images, proprio = model.observe(images, state, times, valid)
-            prediction = model.sample_future(images, proprio, text, steps)
+            context = model.world.condition(images, proprio, text)
+            prediction = model.sample_future(context, steps)
             values = {
                 "world_sample_mse": F.mse_loss(prediction.float(), future.float()),
                 "copy_current_mse": F.mse_loss(current.float(), future.float()),
             }
             if len(actions) > 1:
                 with torch.random.fork_rng(devices):
-                    shuffled = model.sample_actions(images, proprio, text, future.roll(1, dims=0), steps)
-                values["shuffled_goal_action_mse"] = F.mse_loss(shuffled.float(), actions)
-            sampled = model.sample_actions(images, proprio, text, future, steps)
-            values["teacher_goal_action_mse"] = F.mse_loss(sampled.float(), actions)
+                    shuffled_context = model.action_context(images, proprio, text, future.roll(1, dims=0), context)
+                    shuffled = model.action.sample(shuffled_context, steps)
+                values["shuffled_goal_action_mse"] = masked_mse(shuffled, actions, action_valid)
+            teacher_context = model.action_context(images, proprio, text, future, context)
+            sampled = model.action.sample(teacher_context, steps)
+            values["teacher_goal_action_mse"] = masked_mse(sampled, actions, action_valid)
             for name, value in values.items():
                 count = len(actions)
                 sums[name] = sums.get(name, 0.0) + value.item() * count
@@ -238,6 +247,7 @@ def main():
         task_indices=args.task_index,
         history_length=model_options["history_length"],
         history_stride=model_options["history_stride"],
+        action_hz=model_options.get("action_hz"),
     )
     if not len(val):
         raise SystemExit("No held-out windows; reserve at least one validation episode.")
@@ -253,7 +263,10 @@ def main():
         "width": model_options["width"],
         "world_depth": model_options["world_depth"],
         "action_depth": model_options["action_depth"],
-        "world_context_fusion": model_options.get("world_context_fusion", False),
+        "world_context_fusion": model_options.get("shared_fusion", False)
+        or model_options.get("world_context_fusion", False),
+        "shared_fusion": model_options.get("shared_fusion", False),
+        "action_hz": model_options.get("action_hz"),
         "history_length": model_options["history_length"],
         "history_stride": model_options["history_stride"],
     }
@@ -267,6 +280,8 @@ def main():
     if checkpoint is not None:
         saved_model_config = {
             "world_context_fusion": False,
+            "shared_fusion": False,
+            "action_hz": None,
             "history_length": 1,
             "history_stride": 2,
             **checkpoint["model_config"],

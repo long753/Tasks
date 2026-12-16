@@ -1,6 +1,7 @@
 import torch
 
-from task_wam.flow import _euler
+from task_wam.cadence import expand_actions, merge_actions
+from task_wam.flow import _euler, masked_mse
 from task_wam.model import WAM
 
 
@@ -25,6 +26,28 @@ def test_action_loss_uses_ground_truth_without_backpropagating_to_world():
     assert model.world is not None
     assert all(parameter.grad is None for parameter in model.world.parameters())
     assert torch.count_nonzero(model.proprio[0].weight.grad) > 0
+
+
+def test_padded_actions_do_not_change_valid_predictions_or_gradients():
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        model = WAM("wam", 8, 6, 3, 16, 1, 2)
+        images = torch.randn(2, 2, 16, 8)
+        state, text = torch.randn(2, 8), torch.randn(2, 6)
+        actions = torch.randn(2, 3, 7, requires_grad=True)
+        valid = torch.tensor([[True, False, False], [True, True, True]])
+        future = torch.randn_like(images)
+        torch.random.default_generator.manual_seed(42)
+        loss = model.loss(images, state, text, actions, future, action_valid=valid)["action"]
+        torch.random.default_generator.manual_seed(42)
+        changed = actions.detach().masked_fill(~valid.unsqueeze(-1), 100)
+        other = model.loss(images, state, text, changed, future, action_valid=valid)["action"]
+        torch.testing.assert_close(loss, other)
+        (grad,) = torch.autograd.grad(loss, actions)
+        assert grad[~valid].count_nonzero() == 0
+        assert grad[0, 0].abs().sum() > 0
+        pred = torch.tensor([[[1.0], [100.0], [100.0]], [[3.0], [3.0], [3.0]]])
+        assert masked_mse(pred, torch.zeros_like(pred), valid).item() == 5.0
 
 
 def test_euler_uses_left_times_and_latest_state():
@@ -54,7 +77,7 @@ def test_world_context_fusion_preserves_predictions_at_init_and_can_learn():
 
         assert baseline.world is not None and fused.world is not None
         block = fused.world.context_fusion
-        assert block is not None and fused.action.context_fusion is None
+        assert block is not None
         with torch.no_grad():
             context = baseline.world.condition(images, baseline.proprio(state), text)
             fused_context = fused.world.condition(images, fused.proprio(state), text)
@@ -94,3 +117,57 @@ def test_temporal_identity_mask_and_history_gradients():
         for grad in torch.autograd.grad(visual.sum() + proprio.sum(), (images, state, times)):
             assert torch.count_nonzero(grad[0, :-1]) > 0
             assert torch.count_nonzero(grad[1, :-1]) == 0
+
+
+def test_gated_history_is_independent_and_shared_context_gets_action_gradients():
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        model = WAM("wam", 8, 6, 8, 16, 1, 1, history_length=5, shared_fusion=True, action_hz=10)
+        images = torch.randn(2, 5, 2, 16, 8)
+        state = torch.randn(2, 5, 8)
+        text = torch.randn(2, 6)
+        times = torch.arange(-4, 1).expand(2, -1) / 10
+        valid = torch.tensor([[False, True, True, True, True], [False] * 4 + [True]])
+        visual, proprio = model.observe(images, state, times, valid)
+        torch.testing.assert_close(visual, images[:, -1])
+        torch.testing.assert_close(proprio, model.proprio(state[:, -1]))
+
+        future = torch.randn_like(visual, requires_grad=True)
+        loss = model.loss(images, state, text, torch.randn(2, 8, 7), future, times, valid)
+        loss["action"].backward()
+        assert future.grad is None
+        assert model.world is not None and model.world.context_fusion is not None
+        grad = model.world.context_fusion.linear2.weight.grad
+        assert grad is not None and grad.abs().sum() > 0
+        assert all(p.grad is None for p in model.world.blocks.parameters())
+        assert model.temporal is not None
+        for branch in model.temporal.children():
+            gate = branch.gate
+            assert isinstance(gate, torch.nn.Parameter)
+            assert gate.grad is not None and gate.grad.abs() > 0
+            with torch.no_grad():
+                gate.fill_(1)
+
+        images.requires_grad_()
+        state.requires_grad_()
+        visual, proprio = model.observe(images, state, times, valid)
+        torch.testing.assert_close(visual[1], images[1, -1])
+        torch.testing.assert_close(proprio[1], model.proprio(state[:, -1])[1])
+        image_grad = torch.autograd.grad(visual[:, 0].sum(), images)[0]
+        assert image_grad[0, 1:-1, 0].abs().sum() > 0
+        assert image_grad[:, :, 1].count_nonzero() == 0
+        assert image_grad[~valid].count_nonzero() == 0
+        state_grad = torch.autograd.grad(proprio.sum(), state)[0]
+        assert state_grad[0, 1:-1].abs().sum() > 0
+        assert state_grad[~valid].count_nonzero() == 0
+
+
+def test_paired_pose_commands_preserve_rotation_order_gripper_and_odd_tail():
+    commands = torch.tensor([[0.8, 0, 0, 1, 0, 0, -1], [0.8, 0, 0, 0, 1, 0, 1], [0.1, 0, 0, 0, 0, 0, -1]])
+    packed = merge_actions(commands)
+    torch.testing.assert_close(packed[-1], commands[-1])
+    torch.testing.assert_close(packed[0, :3], torch.tensor([1.6, 0, 0]))
+    assert packed[0, 5] < 0  # R_y @ R_x，不能直接相加轴角。
+    split = expand_actions(packed)
+    torch.testing.assert_close(split[:, 6], torch.tensor([1.0, 1, -1, -1]))
+    torch.testing.assert_close(merge_actions(split), packed)

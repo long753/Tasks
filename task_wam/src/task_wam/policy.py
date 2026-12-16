@@ -7,10 +7,9 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
+from task_wam.cadence import controls_per_action, expand_actions
 from task_wam.model import WAM
 from task_wam.representation import Representations
-
-CONTROL_HZ = 20
 
 
 def normalize_state(state: Tensor, stats: Mapping[str, Tensor]) -> Tensor:
@@ -25,12 +24,27 @@ def denormalize_actions(actions: Tensor, stats: Mapping[str, Tensor]) -> Tensor:
     return torch.addcmul(stats["action_mean"], actions, stats["action_std"])
 
 
+def control_actions(
+    chunk: Tensor, stats: Mapping[str, Tensor], action_hz: int | None, count: int | None = None
+) -> Tensor:
+    """Decode a prefix in 20 Hz commands, splitting motion before the caller clips it."""
+    ticks = controls_per_action(action_hz)
+    if count is not None:
+        chunk = chunk[..., : (count + ticks - 1) // ticks, :]
+    actions = denormalize_actions(chunk, stats)
+    if ticks == 1:
+        return actions
+    actions = expand_actions(actions)
+    return actions[..., :count, :] if count is not None and count % ticks else actions
+
+
 class WAMPolicy:
     def __init__(self, model: WAM, encoders: Representations, stats: Mapping[str, Tensor], device: torch.device):
         self.model = model.to(device).eval()
         self.encoders = encoders.to(device).eval()
         self.stats = {name: value.to(device) for name, value in stats.items()}
         self.device = device
+        self.control_horizon = model.action.tokens * controls_per_action(model.action_hz)
 
     @classmethod
     def from_checkpoint(cls, path: Path, device: torch.device, *, with_target: bool = False) -> "WAMPolicy":
@@ -46,8 +60,8 @@ class WAMPolicy:
 
     def history_interval(self, replan_steps: int) -> int:
         """Number of policy requests between consecutive history frames."""
-        if not 1 <= replan_steps <= self.model.action.tokens:
-            raise ValueError(f"--replan-steps must be between 1 and checkpoint horizon {self.model.action.tokens}")
+        if not 1 <= replan_steps <= self.control_horizon:
+            raise ValueError(f"--replan-steps must be between 1 and checkpoint horizon {self.control_horizon}")
         if self.model.history_length == 1:
             return 1
         stride = self.model.history_stride

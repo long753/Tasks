@@ -12,18 +12,29 @@ from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from scripts.eval import REPLAN_ACTIONS
-from task_wam.data import _Episode, _history_offsets, _layout, _load_episodes, _task_names, _window_observations
+from scripts.eval.eval import REPLAN_ACTIONS
+from task_wam.cadence import controls_per_action, expand_actions
+from task_wam.data import (
+    _Episode,
+    _frame_stride,
+    _history_offsets,
+    _layout,
+    _load_episodes,
+    _task_names,
+    _window_observations,
+)
 from task_wam.flow import _euler
 from task_wam.model import WAM
-from task_wam.policy import denormalize_actions, normalize_state
+from task_wam.policy import control_actions, normalize_state
 from task_wam.representation import Representations
 
 PHASES = {-1: "open_switch", 0: "steady", 1: "close_switch"}
 METRICS = ("translation_l2", "rotation_l2", "gripper_mae", "gripper_sign_accuracy", "goal_mse")
 
 
-def _selection(actions: Tensor, horizon: int, regular_per_episode: int) -> tuple[list[int], set[int], Tensor]:
+def _selection(
+    actions: Tensor, horizon: int, regular_per_episode: int, prefix: int
+) -> tuple[list[int], set[int], Tensor]:
     last = len(actions) - horizon - 1
     if last < 0:
         return [], set(), torch.zeros(len(actions), dtype=torch.int8)
@@ -32,18 +43,21 @@ def _selection(actions: Tensor, horizon: int, regular_per_episode: int) -> tuple
     direction = actions[:, 6].sign().to(torch.int8)
     switches = torch.zeros_like(direction)
     switches[1:] = torch.where(direction[:-1] * direction[1:] < 0, direction[1:], 0)
-    # Put each real switch in either of the executed positions when a full goal window exists.
-    events = {frame - offset for frame in switches.nonzero().flatten().tolist() for offset in range(REPLAN_ACTIONS)}
+    # Include every gripper switch in the executed prefix when a full goal window exists.
+    events = {frame - offset for frame in switches.nonzero().flatten().tolist() for offset in range(prefix)}
     return sorted(regular | {t for t in events if 0 <= t <= last}), regular, switches
 
 
 class _ActionWindows(Dataset):
-    def __init__(self, episodes: list[_Episode], horizon: int, regular_per_episode: int, offsets: tuple[int, ...]):
+    def __init__(
+        self, episodes: list[_Episode], horizon: int, regular_per_episode: int, offsets: tuple[int, ...], prefix: int
+    ):
+        self.prefix = prefix
         self.horizon = horizon
         self.offsets = offsets
         self.windows: list[tuple[_Episode, int, bool, Tensor]] = []
         for episode in episodes:
-            starts, regular, switches = _selection(cast(Tensor, episode.actions), horizon, regular_per_episode)
+            starts, regular, switches = _selection(cast(Tensor, episode.actions), horizon, regular_per_episode, prefix)
             self.windows.extend((episode, t, t in regular, switches) for t in starts)
 
     def __len__(self) -> int:
@@ -52,7 +66,7 @@ class _ActionWindows(Dataset):
     def __getitem__(self, index: int) -> dict:
         episode, start, regular, switches = self.windows[index]
         item = _window_observations(episode, start, start + self.horizon, self.offsets)
-        end = start + REPLAN_ACTIONS
+        end = start + self.prefix
         item.update(
             episode_index=episode.index,
             frame_index=start,
@@ -91,6 +105,8 @@ def _check_pair(baseline: dict, candidate: dict) -> None:
         raise SystemExit("The checkpoints must share the dataset and exact held-out split.")
     if any(baseline["model_config"][name] != candidate["model_config"][name] for name in ("horizon", "vision_dim")):
         raise SystemExit("The checkpoints must share horizon and latent dimensions.")
+    if baseline["model_config"].get("action_hz") != candidate["model_config"].get("action_hz"):
+        raise SystemExit("The checkpoints must share the action cadence.")
     if not all(torch.equal(value, candidate["stats"][name]) for name, value in baseline["stats"].items()):
         raise SystemExit("The checkpoints must share state and action normalization statistics.")
 
@@ -124,12 +140,16 @@ def main() -> None:
     baseline = checkpoints["baseline"]
     _check_pair(baseline, checkpoints["candidate"])
     horizon = baseline["model_config"]["horizon"]
-    if horizon < REPLAN_ACTIONS:
+    action_hz = baseline["model_config"].get("action_hz")
+    ticks = controls_per_action(action_hz)
+    prefix = REPLAN_ACTIONS // ticks
+    if horizon < prefix:
         raise SystemExit("The checkpoint horizon is shorter than the executed action prefix.")
     root = args.dataset or Path(baseline["run_config"]["dataset"])
     episode_ids = baseline["split"]["val"][: args.max_episodes]
     info, rows = _layout(root, video=True, episode_ids=episode_ids)
-    by_task = _load_episodes(root, info, rows, _task_names(root), None)
+    frame_stride = _frame_stride(info, action_hz)
+    by_task = _load_episodes(root, info, rows, _task_names(root), None, action_hz=action_hz)
     episodes = sorted(chain.from_iterable(by_task.values()), key=lambda ep: ep.index)
     if [ep.index for ep in episodes] != sorted(episode_ids) or not episodes:
         raise SystemExit("The dataset must contain the selected held-out episodes.")
@@ -143,7 +163,7 @@ def main() -> None:
             raise SystemExit("Both checkpoints must contain a World Model.")
         model.load_state_dict(checkpoint["model"])
         models[key] = (model.to(device).eval(), world)
-        histories[key] = _history_offsets(model.history_length, model.history_stride)
+        histories[key] = _history_offsets(model.history_length, model.history_stride, model.action_hz)
     # Decode the union once, even for paired checkpoints with different temporal strides.
     offsets = tuple(sorted(set(chain.from_iterable(histories.values()))))
     selections = {
@@ -152,7 +172,7 @@ def main() -> None:
         else torch.tensor([offsets.index(t) for t in history], device=device)
         for key, history in histories.items()
     }
-    dataset = _ActionWindows(episodes, horizon, args.windows_per_episode, offsets)
+    dataset = _ActionWindows(episodes, horizon, args.windows_per_episode, offsets, prefix)
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -190,7 +210,10 @@ def main() -> None:
                 encoder.future_images(future_images),
                 torch.stack([text_by_task[key][task] for task in batch["task"]]),
             )
-        target = batch["actions"].to(device, non_blocking=True).clamp(-1, 1)
+        target = batch["actions"].to(device, non_blocking=True)
+        if ticks == 2:
+            target = expand_actions(target)
+        target = target.clamp(-1, 1)
         observations, context, true_context = {}, {}, {}
         for key, (model, world) in models.items():
             tokens, future, text = features["baseline" if crossed_goals else key]
@@ -204,7 +227,7 @@ def main() -> None:
                 )
             observations[key] = current, proprio, future, text
             context[key] = world.condition(current, proprio, text)
-            true_context[key] = model.action.condition(current, proprio, text, future)
+            true_context[key] = model.action_context(current, proprio, text, future, context[key])
         labels = list(
             zip(
                 batch["episode_index"].tolist(),
@@ -234,28 +257,29 @@ def main() -> None:
                     else:
                         goal = generated[goal_name]
                         goal_mse = (goal - future).square().flatten(1).mean(dim=-1)
-                        action_context = model.action.condition(current, proprio, text, goal)
+                        action_context = model.action_context(current, proprio, text, goal, context[key])
                     chunk = _euler(model.action, action_noise, action_context, args.ode_steps)
-                    prediction = denormalize_actions(chunk[:, :REPLAN_ACTIONS], stats).clamp_(-1, 1)
+                    prediction = control_actions(chunk, stats, action_hz, count=REPLAN_ACTIONS).clamp_(-1, 1)
                     scores.append(_step_scores(prediction, target, goal_mse))
                     variants.append((draw, key, goal_name))
         score_rows = torch.stack(scores).cpu().tolist()
         for (draw, expert, goal_name), variant in zip(variants, score_rows, strict=True):
             for (episode, start, task, uniform, switches, gripper), per_step in zip(labels, variant, strict=True):
                 for step, values in enumerate(per_step):
+                    token, tick = divmod(step, ticks)
                     records.append(
                         {
                             "episode_index": episode,
-                            "frame_index": start,
-                            "future_frame_index": start + horizon,
+                            "frame_index": start * frame_stride,
+                            "future_frame_index": (start + horizon) * frame_stride,
                             "task": task,
                             "uniform": uniform,
                             "action_step": step,
-                            "phase": PHASES[switches[step]],
+                            "phase": PHASES[switches[token] if tick == 0 else 0],
                             "draw": draw,
                             "expert": expert,
                             "goal": goal_name,
-                            "gripper_target": gripper[step],
+                            "gripper_target": gripper[token],
                             **dict(zip((*METRICS, "gripper_prediction"), values, strict=True)),
                         }
                     )
@@ -275,6 +299,8 @@ def main() -> None:
         "dataset": str(root),
         "episode_ids": episode_ids,
         "horizon": horizon,
+        "action_hz": action_hz,
+        "frame_stride": frame_stride,
         "executed_actions": REPLAN_ACTIONS,
         "windows": len(dataset),
         "uniform_windows": sum(window[2] for window in dataset.windows),

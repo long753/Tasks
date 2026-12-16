@@ -9,6 +9,45 @@ from .representation import GRID_SIZE
 _IMAGE_SHAPE = (2, GRID_SIZE**2)
 
 
+class _GatedHistory(nn.Module):
+    """当前帧只查询同一路历史，零门控初始化保留当前特征。"""
+
+    def __init__(self, dim: int, tokens: int):
+        super().__init__()
+        self.position = nn.Parameter(torch.randn(tokens, dim) * 0.02)
+        self.time = nn.Linear(1, dim, bias=False)
+        self.norm = nn.LayerNorm(dim)
+        self.attention = nn.MultiheadAttention(dim, 4, batch_first=True)
+        self.gate = nn.Parameter(torch.zeros(()))
+
+    def forward(self, frames: Tensor, times: Tensor, valid: Tensor) -> Tensor:
+        current = frames[:, -1]
+        position = self.position.to(frames.dtype)
+        query = self.norm(current + position)
+        history = frames[:, :-1] + position + self.time(times[:, :-1, None]).unsqueeze(2)
+        memory = self.norm(history).flatten(1, 2)
+        padding = (~valid[:, :-1]).repeat_interleave(current.size(1), dim=1)
+        # 首帧没有历史：避免全遮蔽的 softmax，并严格跳过残差。
+        empty = padding.all(dim=1)
+        padding[:, 0] &= ~empty
+        delta = self.attention(query, memory, memory, key_padding_mask=padding, need_weights=False)[0]
+        return current + self.gate.tanh() * delta.masked_fill(empty[:, None, None], 0)
+
+
+class _ModalityHistory(nn.Module):
+    def __init__(self, vision_dim: int, width: int):
+        super().__init__()
+        self.main = _GatedHistory(vision_dim, GRID_SIZE**2)
+        self.wrist = _GatedHistory(vision_dim, GRID_SIZE**2)
+        self.state = _GatedHistory(width, 1)
+
+    def forward(self, images: Tensor, proprio: Tensor, times: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
+        main = self.main(images[:, :, 0], times, valid)
+        wrist = self.wrist(images[:, :, 1], times, valid)
+        state = self.state(proprio.unsqueeze(2), times, valid)
+        return torch.stack((main, wrist), dim=1), state.squeeze(1)
+
+
 class _TemporalEncoder(nn.Module):
     """当前帧查询历史帧和自身；两个残差投影初始为零，保留单帧策略。"""
 
@@ -93,6 +132,21 @@ class _VisualFlow(ConditionalFlow):
         return self.context_norm(context)
 
 
+class _GoalFlow(ConditionalFlow):
+    """共享当前观测的 34 个 token，仅为未来双视角增加独立投影与位置编码。"""
+
+    def __init__(self, horizon: int, vision_dim: int, width: int, depth: int):
+        super().__init__(horizon, 7, width, depth)
+        self.goal_input = nn.Linear(vision_dim, width)
+        self.goal_position = nn.Parameter(torch.randn(*_IMAGE_SHAPE, width) * 0.02)
+        self.goal_norm = nn.LayerNorm(width)
+
+    def with_goal(self, context: Tensor, goal: Tensor) -> Tensor:
+        tokens = self.goal_input(goal)
+        tokens = self.goal_norm(tokens + self.goal_position.to(tokens.dtype))
+        return torch.cat((context, tokens.flatten(1, 2)), dim=1)
+
+
 class WAM(nn.Module):
     def __init__(
         self,
@@ -106,10 +160,16 @@ class WAM(nn.Module):
         world_context_fusion: bool = False,
         history_length: int = 1,
         history_stride: int = 2,
+        shared_fusion: bool = False,
+        action_hz: int | None = None,
     ):
         super().__init__()
         if mode not in ("wam", "action_only"):
             raise ValueError(f"Unknown model mode: {mode!r}")
+        if shared_fusion and mode != "wam":
+            raise ValueError("Shared fusion requires a world model")
+        self.shared_fusion = shared_fusion
+        self.action_hz = action_hz
         self.proprio = nn.Sequential(nn.Linear(8, width), nn.SiLU(), nn.Linear(width, width))
         self.world = (
             _VisualFlow(
@@ -119,15 +179,20 @@ class WAM(nn.Module):
                 text_dim,
                 width,
                 world_depth,
-                fuse_context=world_context_fusion,
+                fuse_context=shared_fusion or world_context_fusion,
             )
             if mode == "wam"
             else None
         )
-        self.action = _VisualFlow(horizon, 7, vision_dim, text_dim, width, action_depth, uses_subgoal=mode == "wam")
+        self.action = (
+            _GoalFlow(horizon, vision_dim, width, action_depth)
+            if shared_fusion
+            else _VisualFlow(horizon, 7, vision_dim, text_dim, width, action_depth, uses_subgoal=mode == "wam")
+        )
         self.history_length = history_length
         self.history_stride = history_stride
-        self.temporal = _TemporalEncoder(vision_dim, width) if history_length > 1 else None
+        history = _ModalityHistory if shared_fusion else _TemporalEncoder
+        self.temporal = history(vision_dim, width) if history_length > 1 else None
 
     def observe(
         self, images: Tensor, state: Tensor, times: Tensor | None = None, valid: Tensor | None = None
@@ -139,6 +204,14 @@ class WAM(nn.Module):
             raise ValueError("Temporal observation requires relative timestamps and a validity mask")
         return self.temporal(images, proprio, times, valid)
 
+    def action_context(
+        self, images: Tensor, proprio: Tensor, text: Tensor, subgoal: Tensor | None, world_context: Tensor | None
+    ) -> Tensor:
+        if isinstance(self.action, _GoalFlow):
+            assert world_context is not None and subgoal is not None
+            return self.action.with_goal(world_context, subgoal)
+        return self.action.condition(images, proprio, text, subgoal)
+
     def loss(
         self,
         images: Tensor,
@@ -148,32 +221,25 @@ class WAM(nn.Module):
         future: Tensor | None = None,
         times: Tensor | None = None,
         valid: Tensor | None = None,
+        action_valid: Tensor | None = None,
     ) -> dict[str, Tensor]:
         images, proprio = self.observe(images, state, times, valid)
         losses = {}
+        context = None
         if self.world is not None:
             if future is None:
                 raise ValueError("WAM training requires ground-truth future images")
             future = future.detach()
-            losses["world"] = self.world.loss(future.flatten(1, 2), self.world.condition(images, proprio, text))
+            context = self.world.condition(images, proprio, text)
+            losses["world"] = self.world.loss(future.flatten(1, 2), context)
         else:
             future = None
-        losses["action"] = self.action.loss(actions, self.action.condition(images, proprio, text, future))
+        action_context = self.action_context(images, proprio, text, future, context)
+        losses["action"] = self.action.loss(actions, action_context, action_valid)
         return losses
 
     @torch.no_grad()
-    def sample_future(self, images: Tensor, proprio: Tensor, text: Tensor, steps: int = 8) -> Tensor:
+    def sample_future(self, context: Tensor, steps: int = 8) -> Tensor:
         if self.world is None:
             raise ValueError("Action-only mode has no world model")
-        future = self.world.sample(self.world.condition(images, proprio, text), steps)
-        return future.unflatten(1, _IMAGE_SHAPE)
-
-    @torch.no_grad()
-    def sample_actions(
-        self, images: Tensor, proprio: Tensor, text: Tensor, subgoal: Tensor | None = None, steps: int = 8
-    ) -> Tensor:
-        if self.world is not None and subgoal is None:
-            raise ValueError("WAM action sampling requires a subgoal; call sample_future first")
-        if self.world is None and subgoal is not None:
-            raise ValueError("Action-only mode does not use a subgoal")
-        return self.action.sample(self.action.condition(images, proprio, text, subgoal), steps)
+        return self.world.sample(context, steps).unflatten(1, _IMAGE_SHAPE)

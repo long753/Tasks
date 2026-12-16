@@ -19,6 +19,8 @@ from pyarrow import ChunkedArray
 from torch import Tensor
 from torch.utils.data import Dataset
 
+from .cadence import CONTROL_HZ, controls_per_action, merge_actions
+
 _CAMERAS = ("observation.images.image", "observation.images.image2")  # Main, wrist.
 _STATE = "observation.state"
 _ACTION = "action"
@@ -95,6 +97,18 @@ class _Episode:
     actions: Tensor | None
     times: np.ndarray
     videos: tuple[tuple[Path, float], ...]
+    terminal_time: float
+    action_hz: int | None = None
+
+
+def _frame_stride(info: dict, action_hz: int | None) -> int:
+    # 原始动作每行一个控制步；只有旧 10 Hz 模型需要合并动态示范。
+    if action_hz is None or action_hz == CONTROL_HZ:
+        return 1
+    fps = info["fps"]
+    if fps not in (10, 20) or action_hz != 10:
+        raise ValueError(f"Cannot sample {fps} Hz LIBERO data at {action_hz} Hz")
+    return int(fps // action_hz)
 
 
 def _load_episodes(
@@ -105,7 +119,9 @@ def _load_episodes(
     task_indices: list[int] | None,
     *,
     include_actions: bool = True,
+    action_hz: int | None = None,
 ) -> dict[int, list[_Episode]]:
+    frame_stride = _frame_stride(info, action_hz)
     by_file: dict[Path, list[dict]] = defaultdict(list)
     for row in rows:
         by_file[_shard(root, info["data_path"], row, "data")].append(row)
@@ -144,13 +160,33 @@ def _load_episodes(
                 for camera in _CAMERAS
             )
             episode_actions = actions[frames] if actions is not None else None
-            by_task[task].append(_Episode(episode, tasks[task], state[frames], episode_actions, times[frames], videos))
+            if frame_stride == 2 and episode_actions is not None:
+                episode_actions = merge_actions(episode_actions)
+            observations = slice(frames.start, frames.stop, frame_stride)
+            # 降采样可能跳过最后一帧，仍保留原始视频的终止时刻。
+            by_task[task].append(
+                _Episode(
+                    episode,
+                    tasks[task],
+                    state[observations],
+                    episode_actions,
+                    times[observations],
+                    videos,
+                    float(times[frames.stop - 1]),
+                    action_hz,
+                )
+            )
     return by_task
 
 
-def _history_offsets(length: int, stride: int) -> tuple[int, ...]:
+def _history_offsets(length: int, stride: int, action_hz: int | None = None) -> tuple[int, ...]:
     if length < 1 or stride < 1:
         raise ValueError("history_length and history_stride must be positive")
+    # Explicit-rate checkpoints record history stride in 20 Hz control ticks, legacy ones in dataset frames.
+    if length > 1:
+        stride, remainder = divmod(stride, controls_per_action(action_hz))
+        if remainder:
+            raise ValueError("history_stride must span whole policy actions")
     return tuple(range(-(length - 1) * stride, 1, stride))
 
 
@@ -160,18 +196,26 @@ def _window_observations(episode: _Episode, t: int, future: int | None, offsets:
     # Padding and an on-stride first observation can refer to the same video frame.
     times = list(dict.fromkeys(history))
     if future is not None:
-        times.append(float(episode.times[future]))
+        target = float(episode.times[future]) if future < len(episode.times) else episode.terminal_time
+        if target != times[-1]:
+            times.append(target)
     views = [_decode(path, [offset + ts for ts in times]) for path, offset in episode.videos]
     if len(offsets) == 1:
         item = {"images": torch.stack([view[0] for view in views]), "state": episode.state[t], "task": episode.task}
     else:
         decoded = dict(zip(times, zip(*views, strict=True), strict=True))
         images = torch.stack([image for ts in history for image in decoded[ts]])
+        # 视频时间戳只用于解码；显式指定节拍时，历史时间按动作步计算。
+        relative_times = (
+            [(frame - t) / episode.action_hz for frame in frames]
+            if episode.action_hz is not None
+            else [ts - history[-1] for ts in history]
+        )
         item = {
             "images": images.unflatten(0, (len(offsets), len(views))),
             "state": episode.state[frames],
             "task": episode.task,
-            "times": torch.tensor([ts - history[-1] for ts in history], dtype=torch.float32),
+            "times": torch.tensor(relative_times, dtype=torch.float32),
             "valid": torch.tensor([t + offset >= 0 for offset in offsets], dtype=torch.bool),
         }
     if future is not None:
@@ -186,7 +230,8 @@ class _Windows(Dataset):
         self._horizon = horizon
         self._include_future = include_future
         self._offsets = offsets
-        self._ends = list(accumulate(len(episode.times) - horizon for episode in episodes))
+        self._ends = list(accumulate(len(episode.times) for episode in episodes))
+        self._steps = torch.arange(horizon)
 
     def __len__(self) -> int:
         return self._ends[-1] if self._ends else 0
@@ -201,12 +246,24 @@ class _Windows(Dataset):
         t = index - (self._ends[slot - 1] if slot else 0)
         end = t + self._horizon
         item = _window_observations(episode, t, end if self._include_future else None, self._offsets)
-        item["actions"] = cast(Tensor, episode.actions)[t:end]
+        actions = cast(Tensor, episode.actions)[t:end]
+        item["action_valid"] = self._steps < len(actions)
+        if len(actions) < self._horizon:
+            actions = torch.nn.functional.pad(actions, (0, 0, 0, self._horizon - len(actions)))
+        item["actions"] = actions
         return item
 
 
 class _WorldEvalWindows(Dataset):
-    def __init__(self, episodes: list[_Episode], horizon: int, windows_per_episode: int, offsets: tuple[int, ...]):
+    def __init__(
+        self,
+        episodes: list[_Episode],
+        horizon: int,
+        windows_per_episode: int,
+        offsets: tuple[int, ...],
+        frame_stride: int,
+    ):
+        self.frame_stride = frame_stride
         self._horizon = horizon
         self._offsets = offsets
         self._windows: list[tuple[_Episode, int]] = []
@@ -223,7 +280,7 @@ class _WorldEvalWindows(Dataset):
     def __getitem__(self, index: int) -> dict:
         episode, t = self._windows[index]
         item = _window_observations(episode, t, t + self._horizon, self._offsets)
-        item.update(episode_index=episode.index, frame_index=t)
+        item.update(episode_index=episode.index, frame_index=t * self.frame_stride)
         return item
 
 
@@ -254,18 +311,18 @@ def make_datasets(
     *,
     history_length: int = 1,
     history_stride: int = 2,
+    action_hz: int | None = None,
 ) -> tuple[_Windows, _Windows, dict[str, Tensor]]:
     """Split usable episodes within each task and compute moments from train frames only."""
     if horizon < 1 or not 0 <= val_fraction < 1:
         raise ValueError("horizon must be positive and val_fraction must be in [0, 1)")
-    offsets = _history_offsets(history_length, history_stride)
+    offsets = _history_offsets(history_length, history_stride, action_hz)
     root = Path(root)
     info, rows = _layout(root, video=True)
     tasks = _task_names(root)
     if task_indices is not None and (unknown := set(task_indices) - tasks.keys()):
         raise ValueError(f"Unknown dataset task indices: {sorted(unknown)}")
-    usable = [row for row in rows if row["dataset_to_index"] - row["dataset_from_index"] > horizon]
-    by_task = _load_episodes(root, info, usable, tasks, task_indices)
+    by_task = _load_episodes(root, info, rows, tasks, task_indices, action_hz=action_hz)
     train, val = [], []
     rng = random.Random(seed)
     for index in sorted(by_task):
@@ -275,7 +332,7 @@ def make_datasets(
         val.extend(episodes[:n_val])
         train.extend(episodes[n_val:])
     if not train:
-        raise ValueError(f"No episodes with a complete horizon-{horizon} window in {root}")
+        raise ValueError(f"No training episodes in {root}")
     train.sort(key=lambda episode: episode.index)
     val.sort(key=lambda episode: episode.index)
     state_mean, state_std = _moments(episode.state for episode in train)
@@ -292,17 +349,19 @@ def make_world_eval_windows(
     *,
     history_length: int = 1,
     history_stride: int = 2,
+    action_hz: int | None = None,
 ) -> _WorldEvalWindows:
     """Read only the recorded held-out episodes and select fixed observation windows."""
-    offsets = _history_offsets(history_length, history_stride)
+    offsets = _history_offsets(history_length, history_stride, action_hz)
     root = Path(root)
     info, rows = _layout(root, video=True, episode_ids=episode_ids)
-    rows = [row for row in rows if row["dataset_to_index"] - row["dataset_from_index"] > horizon]
+    frame_stride = _frame_stride(info, action_hz)
+    rows = [row for row in rows if row["dataset_to_index"] - row["dataset_from_index"] > horizon * frame_stride]
     if not rows or len(rows) != len(episode_ids):
         raise ValueError("Dataset must contain every selected validation episode with a complete future window")
-    by_task = _load_episodes(root, info, rows, _task_names(root), None, include_actions=False)
+    by_task = _load_episodes(root, info, rows, _task_names(root), None, include_actions=False, action_hz=action_hz)
     episodes = sorted(chain.from_iterable(by_task.values()), key=lambda episode: episode.index)
-    return _WorldEvalWindows(episodes, horizon, windows_per_episode, offsets)
+    return _WorldEvalWindows(episodes, horizon, windows_per_episode, offsets, frame_stride)
 
 
 def read_episode(root: str | Path, episode: int) -> tuple[str, np.ndarray]:

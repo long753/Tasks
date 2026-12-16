@@ -47,21 +47,21 @@ libero 任务说明：
 测试指令：
 ```bash
 uv run --locked scripts/eval/eval.py \
-  --checkpoint outputs/train_temporal_spatial_s20k_ft10k_b4/static/last.pt \
+  --checkpoint outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/last.pt \
   --suite libero_spatial --episodes 5 \
-  --video-dir outputs/train_temporal_spatial_s20k_ft10k_b4/static/eval_spatial
+  --video-dir outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/eval_spatial
 ```
 
 libero-dynamic 测试：
 ```bash
 uv run --locked scripts/eval/eval_dynamic.py \
-  --checkpoint models/JEPA-WAM/v1_full_s40k_b16.pt \
+  --checkpoint outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/last.pt \
   --suite libero_spatial \
   --levels l1 \
   --speeds 0.03 \
   --replan-steps 2 \
   --save-videos \
-  --output outputs/eval_libero_dynamic/v1_full/
+  --output outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/eval_dynamic
 ```
 
 ## 实验项目
@@ -75,3 +75,5 @@ uv run --locked scripts/eval/eval_dynamic.py \
 
 
 **实验四：libero-dynamic 测试**
+
+

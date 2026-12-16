@@ -9,12 +9,13 @@ encoders:
   text_model: models/MiniLM-L6-v2
 model:
   horizon: 8
-  history_length: 4
-  history_stride: 2
+  action_hz: 20  # 每行原始动作对应一个控制步，不按视频帧率重采样
+  history_length: 5
+  history_stride: 2  # 20 Hz 控制步，间隔 100 ms
   width: 384
   world_depth: 6
   action_depth: 4
-  world_context_fusion: false
+  shared_fusion: true
 training:
   output: outputs/wam
   device: cuda

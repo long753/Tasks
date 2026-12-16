@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 import numpy as np
 import torch
 
+from task_wam.cadence import CONTROL_HZ
 from task_wam.flow import _euler
-from task_wam.policy import CONTROL_HZ, ObservationHistory, WAMPolicy, denormalize_actions
+from task_wam.policy import ObservationHistory, WAMPolicy, control_actions
 from task_wam.progress import EvalProgress
 
 if TYPE_CHECKING:
@@ -173,7 +174,8 @@ def rollout_policy(
     world = model.world
     if world is None and (goal_samples != 1 or oracle_goal is not None):
         raise ValueError("Subgoal comparisons require a World Model")
-    history = ObservationHistory(policy, min(REPLAN_ACTIONS, model.action.tokens))
+    replan_steps = min(REPLAN_ACTIONS, policy.control_horizon)
+    history = ObservationHistory(policy, replan_steps)
     action_rng, first_world_rng, extra_world_rng = (
         torch.Generator(device=policy.device).manual_seed(3 * seed + offset) for offset in range(3)
     )
@@ -194,10 +196,13 @@ def rollout_policy(
             if goal is None:
                 raise _GoalUnavailable(step)
         raw, current, proprio = history.observe(images, state, step / CONTROL_HZ)
-        if world is not None and goal is None:
+        world_context = None
+        if world is not None and goal is None and not goal_samples:
             goal = raw
-            if goal_samples:
-                context = world.condition(current, proprio, text)
+        if world is not None and (goal is None or model.shared_fusion):
+            world_context = world.condition(current, proprio, text)
+            if goal is None:
+                context = world_context
                 shape = (1, world.tokens, world.channels)
                 # The single and mean arms share their first draw; neither stream advances the action RNG.
                 noise = torch.randn(shape, device=policy.device, dtype=torch.float32, generator=first_world_rng)
@@ -216,13 +221,13 @@ def rollout_policy(
                 goal = prediction.reshape_as(current)
 
         action = model.action
-        context = action.condition(current, proprio, text, goal)
+        context = model.action_context(current, proprio, text, goal, world_context)
         noise = torch.randn(
             (1, action.tokens, action.channels), device=policy.device, dtype=torch.float32, generator=action_rng
         )
         chunk = _euler(action, noise, context, ode_steps)
-        count = min(REPLAN_ACTIONS, budget - step)
-        actions = denormalize_actions(chunk[0, :count], policy.stats).cpu().numpy()
+        count = min(replan_steps, budget - step)
+        actions = control_actions(chunk[0], policy.stats, model.action_hz, count).cpu().numpy()
         elapsed_ms += (perf_counter() - start) * 1000
         replans += 1
         return actions
@@ -393,7 +398,7 @@ def main() -> None:
             "device": args.device if policy is not None else None,
             "ode_steps": args.steps if policy is not None else None,
             "max_steps": max_steps,
-            "replan_actions": REPLAN_ACTIONS if policy is not None else None,
+            "replan_actions": min(REPLAN_ACTIONS, policy.control_horizon) if policy is not None else None,
             "successes": successes,
             "episodes": len(rows),
             "success_rate": success_rate,

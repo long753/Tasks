@@ -43,7 +43,7 @@ def parse_args():
     parser.add_argument("--init-state-id", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--steps", type=int, default=8, help="Euler steps per flow")
-    parser.add_argument("--replan-steps", type=int, default=2)
+    parser.add_argument("--replan-steps", type=int, default=2, help="20 Hz commands per policy request (default: 2)")
     parser.add_argument("--max-steps", type=int, default=200)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--save-videos", action="store_true", help="Record both model views at 60 fps")

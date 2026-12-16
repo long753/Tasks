@@ -101,6 +101,7 @@ def main() -> None:
         args.windows_per_episode,
         history_length=model.history_length,
         history_stride=model.history_stride,
+        action_hz=model.action_hz,
     )
     use_cuda = device.type == "cuda"
     loader = DataLoader(
@@ -138,7 +139,7 @@ def main() -> None:
                 images, proprio = model.observe(features, state)
             context = world.condition(images, proprio, text)
             target = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
-            draw = partial(world.sample, context, args.ode_steps)
+            draw = partial(model.sample_future, context, args.ode_steps)
             scores = _scores(current, target, draw, args.samples)
             windows = zip(
                 batch["episode_index"].tolist(),
@@ -154,7 +155,7 @@ def main() -> None:
                             {
                                 "episode_index": episode,
                                 "frame_index": frame,
-                                "future_frame_index": frame + horizon,
+                                "future_frame_index": frame + horizon * dataset.frame_stride,
                                 "task": task,
                                 "view": view,
                                 "region": region,
@@ -171,6 +172,8 @@ def main() -> None:
         "checkpoint_step": checkpoint["step"],
         "dataset": str(root),
         "horizon": horizon,
+        "action_hz": model.action_hz,
+        "frame_stride": dataset.frame_stride,
         "history_length": model.history_length,
         "history_stride": model.history_stride,
         "episode_ids": episode_ids,

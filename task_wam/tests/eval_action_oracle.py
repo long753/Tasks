@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from scripts.eval import (
+from scripts.eval.eval import (
     REPLAN_ACTIONS,
     _camera_views,
     configure_libero,
@@ -24,6 +24,7 @@ from scripts.eval import (
     policy_inputs,
     rollout_policy,
 )
+from task_wam.cadence import CONTROL_HZ, expand_actions
 from task_wam.data import _layout, _load_episodes, _task_names, _window_observations
 from task_wam.policy import WAMPolicy
 from tests.compare_world_goals import _summarize
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
     from lerobot.envs.libero import LiberoEnv
     from lerobot.processor.env_processor import LiberoProcessorStep
 
-    from scripts.eval import _VideoWriter
+    from scripts.eval.eval import _VideoWriter
 
 SUITE = "libero_spatial"
 SCALES = np.array([0.075, 0.06, 0.02])  # EEF, target bowl, gripper aperture (meters).
@@ -102,7 +103,7 @@ class _OracleGoal:
         self.policy = policy
         self.env = env
         self.reference = reference
-        self.horizon = policy.model.action.tokens
+        self.horizon = policy.control_horizon
         self.cursor = 0
         self.cache: dict[int, Tensor] = {}
         self.trace: list[dict] = []
@@ -144,7 +145,7 @@ class _OracleGoal:
 def _save_video(path: Path, frames: list[np.ndarray]) -> None:
     from imageio.v2 import get_writer
 
-    with get_writer(path, fps=20) as writer:
+    with get_writer(path, fps=CONTROL_HZ) as writer:
         for main, wrist in frames:
             cast("_VideoWriter", writer).append_data(np.concatenate((main, wrist), axis=1))
 
@@ -211,7 +212,10 @@ def main() -> None:
                 distances = (demo_images - _describe(images[0])).square().mean(dim=1)
                 for index in distances.argsort()[: args.max_candidates].tolist():
                     demo = demos[index]
-                    actions = cast(Tensor, demo.actions).numpy()[:budget]
+                    commands = cast(Tensor, demo.actions)
+                    if policy.model.action_hz == 10 and info["fps"] == 10:
+                        commands = expand_actions(commands[: (budget + 1) // 2])
+                    actions = commands[:budget].numpy()
                     probe_steps, _ = _replay(new_env, processor, episode, seed, actions, capture=False)
                     steps = 0
                     if probe_steps:
@@ -273,8 +277,10 @@ def main() -> None:
         seed=args.seed,
         ode_steps=args.steps,
         max_steps=budget,
-        replan_actions=REPLAN_ACTIONS,
+        replan_actions=min(REPLAN_ACTIONS, policy.control_horizon),
         horizon=policy.model.action.tokens,
+        action_hz=policy.model.action_hz,
+        control_horizon=policy.control_horizon,
         starts_requested=len(cases),
         paired_starts=len(rows) // 2,
         reference_attempts=len(attempts),
