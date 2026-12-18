@@ -2,14 +2,18 @@
 
 import argparse
 import json
+import os
+from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
 from typing import TypedDict
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import yaml
-from torch.utils.data import BatchSampler, DataLoader, RandomSampler
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import BatchSampler, ConcatDataset, DataLoader, RandomSampler
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
@@ -39,6 +43,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config/train.yaml"))
     parser.add_argument("--dataset", help="Override the dataset directory in the training config")
+    parser.add_argument("--mix-dataset", help="Draw half of every batch from this second dataset")
     parser.add_argument("--task-index", type=int, nargs="+", help="Select dataset task indices (default: all tasks)")
     parser.add_argument("--vision-model", help="Hugging Face ID or local pretrained checkpoint directory")
     parser.add_argument("--world-context-fusion", action=argparse.BooleanOptionalAction, default=None)
@@ -49,6 +54,7 @@ def parse_args():
     source.add_argument("--init-from", type=Path, help="Start a new run with checkpoint weights and a new optimizer")
     parser.add_argument("--device")
     parser.add_argument("--output")
+    parser.add_argument("--keep-every", type=int, help="Keep a numbered checkpoint every N steps in addition to last.pt")
     for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps"):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "temporal-lr", "vision-lr", "ema-momentum"):
@@ -94,21 +100,51 @@ def parse_args():
     for name in ("steps", "batch_size", "val_batches", "ode_steps", "log_every", "val_every"):
         if options[name] < 1:
             parser.error(f"{name} must be positive")
+    if args.keep_every is not None and (args.keep_every < 1 or args.keep_every % options["val_every"]):
+        parser.error("--keep-every must be a positive multiple of val_every")
+    if args.mix_dataset and options["batch_size"] % 2:
+        parser.error("--mix-dataset requires an even batch size")
     if options["workers"] < 0 or config["model"]["horizon"] < 1:
         parser.error("workers must be nonnegative and horizon must be positive")
     return args, config
 
 
-def batches(dataset, options, device, seed, *, cursor=0):
+def batches(dataset, options, device, seed, *, cursor=0, rank=0, world_size=1):
     generator = torch.Generator().manual_seed(seed)
-    sampler = BatchSampler(RandomSampler(dataset, generator=generator), options["batch_size"], drop_last=False)
+    size = options["batch_size"]
+    if size % world_size:
+        raise ValueError("Global batch size must be divisible by the number of processes")
+    if isinstance(dataset, ConcatDataset):
+        # 两个数据源各自无放回打乱；较短的数据源用完后一起进入下一轮。
+        offset, total = dataset.cumulative_sizes
+        half = size // 2
+        if half % world_size:
+            raise ValueError("Each process needs an equal number of static and dynamic samples")
+        left = BatchSampler(RandomSampler(range(offset), generator=generator), half, drop_last=True)
+        right = BatchSampler(RandomSampler(range(total - offset), generator=generator), half, drop_last=True)
+        count = min(len(left), len(right))
+        if not count:
+            raise ValueError("Each mixed dataset must have at least half a batch of windows")
+        sampler = (a + [offset + i for i in b] for a, b in zip(left, right))
+    else:
+        sampler = BatchSampler(RandomSampler(dataset, generator=generator), size, drop_last=world_size > 1)
+        count = len(sampler)
+        if not count:
+            raise ValueError("Distributed training needs at least one full global batch")
+    # 先按全局游标恢复，再交错分给各卡；每卡只解码自己的样本。
+    indices = islice(sampler, cursor, None)
+    local_batches = (batch[rank::world_size] for batch in indices) if world_size > 1 else indices
+    workers = options["workers"]
+    distributed_workers = workers and dist.is_initialized()
     return DataLoader(
         dataset,
-        batch_sampler=islice(sampler, cursor, None),
-        num_workers=options["workers"],
+        batch_sampler=local_batches,
+        num_workers=workers,
+        multiprocessing_context="forkserver" if distributed_workers else None,
+        prefetch_factor=1 if distributed_workers else None,
         pin_memory=device.type == "cuda",
         generator=torch.Generator().manual_seed(seed),
-    ), len(sampler)
+    ), count
 
 
 def encode(batch, encoders, stats, device):
@@ -123,6 +159,20 @@ def encode(batch, encoders, stats, device):
     future = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
     action_valid = batch["action_valid"].to(device, non_blocking=True)
     return images, state, text, actions, future, times, valid, action_valid
+
+
+class _TrainingStep(torch.nn.Module):
+    """让 DDP 在同一次 forward 中跟踪在线视觉编码器与 WAM 的梯度。"""
+
+    def __init__(self, model, encoders, stats, device):
+        super().__init__()
+        self.model = model
+        self.encoders = encoders
+        self.stats = stats
+        self.device = device
+
+    def forward(self, batch):
+        return self.model.loss(*encode(batch, self.encoders, self.stats, self.device))
 
 
 @torch.no_grad()
@@ -227,6 +277,22 @@ def _save_loss_curves(metrics_path: Path) -> None:
 
 def main():
     args, config = parse_args()
+    device = torch.device(config["training"]["device"])
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size == 1:
+        return _train(args, config, device, 0, 1)
+    if device.type == "cuda":
+        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+        torch.cuda.set_device(device)
+    dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+    try:
+        _train(args, config, device, dist.get_rank(), world_size)
+    finally:
+        dist.destroy_process_group()
+
+
+def _train(args, config, device, rank, world_size):
+    primary = rank == 0
     options = config["training"]
     model_options = config["model"]
     encoder_config = config["encoders"]
@@ -234,21 +300,27 @@ def main():
     path = output / "last.pt"
     if path.exists() and args.resume is None:
         raise SystemExit(f"{path} already exists; set --output or --resume.")
-    device = torch.device(options["device"])
+    if primary:
+        size = options["batch_size"]
+        print(f"训练进程: {world_size} | 全局 batch: {size} | 每进程: {size // world_size}", flush=True)
     seed = config["seed"]
     torch.manual_seed(seed)
 
     # 按轨迹划分训练集和验证集；每个训练窗口都包含真实未来帧。
-    train, val, stats = make_datasets(
-        config["dataset"],
-        model_options["horizon"],
-        seed,
-        config["val_fraction"],
-        task_indices=args.task_index,
-        history_length=model_options["history_length"],
-        history_stride=model_options["history_stride"],
-        action_hz=model_options.get("action_hz"),
-    )
+    def load_windows(root, stats=None):
+        return make_datasets(
+            root,
+            model_options["horizon"],
+            seed,
+            config["val_fraction"],
+            task_indices=args.task_index,
+            history_length=model_options["history_length"],
+            history_stride=model_options["history_stride"],
+            action_hz=model_options.get("action_hz"),
+            stats=stats,
+        )
+
+    train, val, stats = load_windows(config["dataset"])
     if not len(val):
         raise SystemExit("No held-out windows; reserve at least one validation episode.")
     split = {"train": list(train.episode_ids), "val": list(val.episode_ids)}
@@ -274,6 +346,15 @@ def main():
     tune_vision = options["vision_lr"] > 0
     visual_training = {name: options[name] for name in ("vision_lr", "ema_momentum")} if tune_vision else None
     run_config = {"seed": seed, "batch_size": options["batch_size"], "dataset": config["dataset"]}
+    if train.action_offset:
+        run_config["action_offset"] = train.action_offset
+    if args.mix_dataset:
+        other_train, other_val, _ = load_windows(args.mix_dataset, stats)
+        run_config["mix_dataset"] = args.mix_dataset
+        run_config["mix_action_offset"] = other_train.action_offset
+        split.update(mix_train=list(other_train.episode_ids), mix_val=list(other_val.episode_ids))
+        train = ConcatDataset([train, other_train])
+        val = ConcatDataset([val, other_val])
 
     source = args.resume or args.init_from
     checkpoint = torch.load(source, map_location="cpu", weights_only=True, mmap=True) if source else None
@@ -304,12 +385,16 @@ def main():
             initial = {name: value for name, value in model.state_dict().items() if name.startswith(tuple(added))}
             weights = initial | weights
         model.load_state_dict(weights)
-        # 跨数据集微调保留新训练集的状态和动作统计量，不沿用静态分布。
-        if same_dataset and split == checkpoint["split"]:
+        # 混合训练沿用主数据集的归一化，两个来源使用同一套动作和状态坐标。
+        if (
+            same_dataset
+            and run_config.get("action_offset") == checkpoint["run_config"].get("action_offset")
+            and all(split[key] == checkpoint["split"][key] for key in ("train", "val"))
+        ):
             stats = checkpoint["stats"]
 
     # 先缓存原始预训练特征，后续验证只比较在线编码器，不再反复加载参考模型。
-    vision_reference = _vision_reference(encoders, val, device, options, seed) if tune_vision else None
+    vision_reference = _vision_reference(encoders, val, device, options, seed) if primary and tune_vision else None
     if checkpoint is not None:
         encoders.load_vision(checkpoint, with_target=tune_vision)
     save_vision = tune_vision or (checkpoint is not None and "vision_online" in checkpoint)
@@ -323,27 +408,50 @@ def main():
         encoders.vision.requires_grad_(True)
         groups.append({"params": list(encoders.vision.parameters()), "lr": options["vision_lr"]})
     optimizer = torch.optim.AdamW(groups)
+    device_stats = {key: value.to(device) for key, value in stats.items()}
+    training_step = _TrainingStep(model, encoders, device_stats, device)
+    if world_size > 1:
+        training_step = DistributedDataParallel(
+            training_step,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            broadcast_buffers=False,
+            static_graph=True,
+            gradient_as_bucket_view=True,
+        )
 
     # 续训恢复优化器、步数、采样和 EMA；--init-from 则从第 0 步开始。
+    saved_rng = None
     step = epoch = cursor = 0
     if args.resume is not None and checkpoint is not None:
         if (run_config, visual_training) != (checkpoint["run_config"], checkpoint.get("visual_training")):
-            raise SystemExit("Resume requires the same seed, batch size and visual training settings.")
+            raise SystemExit("Resume requires the same datasets, seed, batch size and visual training settings.")
         optimizer.load_state_dict(checkpoint["optimizer"])
         step, epoch, cursor = (checkpoint[key] for key in ("step", "epoch", "cursor"))
-        torch.set_rng_state(checkpoint["rng"])
-        if device.type == "cuda" and checkpoint["cuda_rng"] is not None:
-            torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
+        if primary:
+            saved_rng = checkpoint["rng"], checkpoint["cuda_rng"]
+        elif rank <= len(checkpoint.get("worker_rng", [])):
+            saved_rng = checkpoint["worker_rng"][rank - 1]
+    # 所有进程共享采样顺序，但 Flow Matching 的噪声流相互独立。
+    if saved_rng is not None:
+        torch.set_rng_state(saved_rng[0])
+        if device.type == "cuda" and saved_rng[1] is not None:
+            torch.cuda.set_rng_state(saved_rng[1], device)
+    elif not primary:
+        torch.manual_seed(seed + rank + step * world_size)
     initialized_from = str(args.init_from) if args.init_from else (checkpoint or {}).get("initialized_from")
-    output.mkdir(parents=True, exist_ok=True)
+    if primary:
+        output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "metrics.jsonl"
-    device_stats = {key: value.to(device) for key, value in stats.items()}
 
     with (
-        SummaryWriter(
-            log_dir=str(output / "tensorboard"),
-            purge_step=step + 1 if args.resume is not None else None,
-            flush_secs=10,
+        (
+            SummaryWriter(
+                log_dir=str(output / "tensorboard"),
+                purge_step=step + 1 if args.resume is not None else None,
+                flush_secs=10,
+            )
+            if primary
+            else nullcontext()
         ) as writer,
         tqdm(
             total=options["steps"],
@@ -351,11 +459,12 @@ def main():
             desc="训练进度",
             unit="step",
             dynamic_ncols=True,
-            disable=None,
+            disable=None if primary else True,
         ) as progress,
     ):
 
         def log(step, phase, **metrics):
+            assert writer is not None
             line = json.dumps({"step": step, "phase": phase, **metrics})
             with tqdm.external_write_mode():
                 print(line, flush=True)
@@ -365,13 +474,15 @@ def main():
                 writer.add_scalar(f"{phase}/{name}", value, step)
 
         while step < options["steps"]:
-            loader, n_batches = batches(train, options, device, seed + epoch, cursor=cursor)
+            loader, n_batches = batches(
+                train, options, device, seed + epoch, cursor=cursor, rank=rank, world_size=world_size
+            )
             model.train()
             for batch in islice(loader, options["steps"] - step):
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                     # 动作分支始终以真实未来图像特征为条件。
-                    losses = model.loss(*encode(batch, encoders, device_stats, device))
+                    losses = training_step(batch)
                     total = options["action_weight"] * losses["action"] + losses["world"]
                 total.backward()
                 optimizer.step()
@@ -382,10 +493,22 @@ def main():
                 progress.update()
                 final = step == options["steps"]
                 if step == 1 or step % options["log_every"] == 0 or final:
-                    log(step, "train", loss=total.item(), **{key: value.item() for key, value in losses.items()})
+                    values = torch.stack([total.detach(), losses["world"].detach(), losses["action"].detach()])
+                    if world_size > 1:
+                        dist.reduce(values, dst=0)
+                    if primary:
+                        loss, world, action = (values / world_size).tolist()
+                        log(step, "train", loss=loss, world=world, action=action)
 
                 # 定期验证，并通过替换临时文件保存完整的检查点。
                 if step % options["val_every"] == 0 or final:
+                    rng = torch.get_rng_state(), torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+                    states = [None] * world_size if primary else None
+                    if world_size > 1:
+                        dist.gather_object(rng, states, dst=0)
+                        if not primary:
+                            dist.barrier()
+                            continue
                     log(
                         step,
                         "val",
@@ -422,16 +545,22 @@ def main():
                             "epoch": epoch + (cursor == n_batches),
                             "cursor": cursor % n_batches,
                             "run_config": run_config,
-                            "rng": torch.get_rng_state(),
-                            "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                            "rng": rng[0],
+                            "cuda_rng": rng[1],
+                            "worker_rng": states[1:] if states else [],
                         },
                         pending,
                     )
                     pending.replace(path)
+                    if args.keep_every and step % args.keep_every == 0:
+                        # last.pt 通过原子替换更新，硬链接保留当时的完整检查点，无需重复写盘。
+                        (output / f"step_{step}.pt").hardlink_to(path)
+                    if world_size > 1:
+                        dist.barrier()
             epoch += 1
             cursor = 0
 
-    if metrics_path.is_file():
+    if primary and metrics_path.is_file():
         _save_loss_curves(metrics_path)
 
 

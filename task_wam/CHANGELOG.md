@@ -1,5 +1,23 @@
 # 变更记录
 
+## 视觉编码器诊断
+
+- `bash scripts/eval/diagnose_encoder.sh` 对比原始 DINOv3 与 40k、90k、100k 编码器投影前后的状态解码、时间连续性和 Top-5 检索，结果保存在 `outputs/encoder_diagnostics/`。
+
+## 离线模型诊断
+
+- `scripts/eval/diagnose.py --checkpoint <模型>` 对比双视角特征、训练与验证损失、真实与预测子目标的动作误差。`bash scripts/eval/diagnose_all.sh` 批量评估静态 LIBERO 检查点，结果保存到模型目录下的 `diagnostics/`。
+
+## 静态 LIBERO 40 任务
+
+- `bash scripts/train/train_libero40_3090.sh` 从头训练 100k 步，默认双卡、全局 batch 32。每 10k 步保留完整检查点，重启从 `last.pt` 续训。
+
+## Spatial 混合微调
+
+- 服务器训练默认使用 GPU 5、6，保持全局 batch 32。用 `GPU=5` 切换为单卡，混合阶段每卡静态和动态样本各半。
+- 动态示范使用观测后的下一条动作，末帧仍用于未来图像监督。原始数据与静态示范不变。
+- `bash scripts/train/train_mixed_spatial_3090.sh` 直接从已有的静态 Spatial 20k 检查点混合微调 3k 步，已有混合检查点时自动续训。`bash scripts/eval/eval_mixed_spatial.sh` 分别评测静态、动态零延迟及动态实测延迟。
+
 ## Spatial 原始动作训练
 
 - 静态和动态示范均按每行一个 20 Hz 控制步训练，视频按原时间戳读取。历史间隔 100 ms，预测 8 步（400 ms），每次执行两条原始指令再规划。

@@ -47,33 +47,42 @@ libero 任务说明：
 测试指令：
 ```bash
 uv run --locked scripts/eval/eval.py \
-  --checkpoint outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/last.pt \
+  --checkpoint outputs/train_full_gated_s100k_b32/step_10000.pt \
   --suite libero_spatial --episodes 5 \
-  --video-dir outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/eval_spatial
+  --video-dir outputs/train_full_gated_s100k_b32/eval_step_10000/spatial
 ```
 
 libero-dynamic 测试：
 ```bash
 uv run --locked scripts/eval/eval_dynamic.py \
-  --checkpoint outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/last.pt \
+  --checkpoint outputs/train_gated_spatial_20hz_s20k_ft10k_b32/mixed/last.pt \
   --suite libero_spatial \
   --levels l1 \
   --speeds 0.03 \
   --replan-steps 2 \
   --save-videos \
-  --output outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/eval_dynamic
+  --output outputs/train_gated_spatial_20hz_s20k_ft10k_b32/mixed/eval_dynamic
 ```
 
 ## 实验项目
 **实验一： Vision Encoder 选择**
+实验结果：`outputs/compare_encoder`
+
+对比模型：
+- DINOv3-ViT-B
+- DINOv3-ViT-L
+- DINOv3-ViT-S
+- DINOv3-ViT-S+
+- 标准 ViT 重零训练
 
 
 **实验二：JEPA 的消融实验**
+实验结果：`outputs/compare_jepa`
 
 
-**实验三：模型扩展训练**
+**实验三：模型 Scalling 测评**
+实验结果：`outputs/train_full_gated_s100k_b32`
 
 
 **实验四：libero-dynamic 测试**
-
-
+测试模型：

@@ -10,7 +10,7 @@ import torch
 from task_wam import data
 
 
-def _write_dataset(tmp_path, monkeypatch, tasks, specs, fps):
+def _write_dataset(tmp_path, monkeypatch, tasks, specs, fps, *, dynamic=False):
     cameras = ("observation.images.image", "observation.images.image2")
     meta = tmp_path / "meta"
     episode_file = meta / "episodes/chunk-000/file-000.parquet"
@@ -22,7 +22,7 @@ def _write_dataset(tmp_path, monkeypatch, tasks, specs, fps):
             {
                 "codebase_version": "v3.0",
                 "fps": fps,
-                "features": {},
+                "features": {"dynamic.speed_mps": {}} if dynamic else {},
                 "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
                 "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
             }
@@ -163,6 +163,69 @@ def test_raw_controls_keep_video_indices_and_use_control_time(tmp_path, monkeypa
     assert tail["future_images"][0, 0, 0, 0] == 24
     assert tail["action_valid"].tolist() == [True, True] + [False] * 6
     torch.testing.assert_close(tail["actions"][:2], actions[-2:])
+
+
+@pytest.mark.parametrize("action_hz", [10, 20])
+def test_dynamic_post_action_alignment(tmp_path, monkeypatch, action_hz):
+    _, states, actions = _write_dataset(tmp_path, monkeypatch, {4: "place"}, [(4, 6), (4, 1), (4, 3)], 20, dynamic=True)
+    train, _, stats = data.make_datasets(tmp_path, 2, 17, 0, action_hz=action_hz)
+    stride = 20 // action_hz
+    first = train[0]
+    torch.testing.assert_close(first["state"], states[0])
+    torch.testing.assert_close(first["actions"][0, :3], actions[1 : 1 + stride, :3].sum(0))
+    assert first["future_images"][0, 0, 0, 0] == 2 * stride
+    last = train[4 // stride]
+    torch.testing.assert_close(last["actions"][0], actions[5])
+    assert last["action_valid"].tolist() == [True, False]
+    assert last["future_images"][0, 0, 0, 0] == 5
+    assert train[4 // stride + 1]["images"][0, 0, 0, 0] == 7
+    if action_hz == 20:
+        torch.testing.assert_close(stats["action_mean"], actions[[1, 2, 3, 4, 5, 8, 9]].mean(0))
+        torch.testing.assert_close(stats["state_mean"], states[[0, 1, 2, 3, 4, 7, 8]].mean(0))
+
+
+def test_mixed_batches_balance_and_resume():
+    from torch.utils.data import ConcatDataset, TensorDataset
+
+    from scripts.train.train import batches
+
+    dataset = ConcatDataset([TensorDataset(torch.arange(9)), TensorDataset(torch.arange(100, 112))])
+    options = {"batch_size": 4, "workers": 0}
+    loader, count = batches(dataset, options, torch.device("cpu"), 42)
+    rows = [batch.tolist() for (batch,) in loader]
+    assert count == len(rows) == 4
+    assert all(sum(i >= 100 for i in row) == 2 for row in rows)
+    assert len({i for row in rows for i in row}) == 16
+    resumed, _ = batches(dataset, options, torch.device("cpu"), 42, cursor=2)
+    assert [batch.tolist() for (batch,) in resumed] == rows[2:]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_distributed_batches_partition_global_order_and_resume(mixed):
+    from torch.utils.data import ConcatDataset, TensorDataset
+
+    from scripts.train.train import batches
+
+    dataset = TensorDataset(torch.arange(19))
+    if mixed:
+        dataset = ConcatDataset([dataset, TensorDataset(torch.arange(100, 119))])
+    options = {"batch_size": 8, "workers": 0}
+
+    def sample(**kwargs):
+        loader, count = batches(dataset, options, torch.device("cpu"), 42, **kwargs)
+        return [batch.tolist() for (batch,) in loader], count
+
+    reference, _ = sample()
+    left, count = sample(rank=0, world_size=2)
+    right, _ = sample(rank=1, world_size=2)
+    assert len(left) == len(right) == count == (4 if mixed else 2)
+    for original, a, b in zip(reference, left, right):
+        assert len(a) == len(b) == 4
+        assert set(a).isdisjoint(b)
+        assert a == original[::2] and b == original[1::2]
+        if mixed:
+            assert sum(i >= 100 for i in a) == sum(i >= 100 for i in b) == 2
+    assert sample(rank=1, world_size=2, cursor=1)[0] == right[1:]
 
 
 @pytest.mark.parametrize("fps", [10, 20])

@@ -111,6 +111,11 @@ def _frame_stride(info: dict, action_hz: int | None) -> int:
     return int(fps // action_hz)
 
 
+def _action_offset(info: dict) -> int:
+    # LIBERO-Dynamic 原始示范先执行动作再记录观测，当前观测对应下一行的指令。
+    return int("dynamic.speed_mps" in info["features"])
+
+
 def _load_episodes(
     root: Path,
     info: dict,
@@ -122,6 +127,7 @@ def _load_episodes(
     action_hz: int | None = None,
 ) -> dict[int, list[_Episode]]:
     frame_stride = _frame_stride(info, action_hz)
+    offset = _action_offset(info) if include_actions else 0
     by_file: dict[Path, list[dict]] = defaultdict(list)
     for row in rows:
         by_file[_shard(root, info["data_path"], row, "data")].append(row)
@@ -159,11 +165,13 @@ def _load_episodes(
                 )
                 for camera in _CAMERAS
             )
-            episode_actions = actions[frames] if actions is not None else None
+            if frames.stop - frames.start <= offset:
+                continue
+            episode_actions = actions[frames.start + offset : frames.stop] if actions is not None else None
             if frame_stride == 2 and episode_actions is not None:
                 episode_actions = merge_actions(episode_actions)
-            observations = slice(frames.start, frames.stop, frame_stride)
-            # 降采样可能跳过最后一帧，仍保留原始视频的终止时刻。
+            observations = slice(frames.start, frames.stop - offset, frame_stride)
+            # 动态末帧没有下一条指令，仍可作为最后一个窗口的真实未来图像。
             by_task[task].append(
                 _Episode(
                     episode,
@@ -224,7 +232,10 @@ def _window_observations(episode: _Episode, t: int, future: int | None, offsets:
 
 
 class _Windows(Dataset):
-    def __init__(self, episodes: list[_Episode], horizon: int, include_future: bool, offsets: tuple[int, ...]):
+    def __init__(
+        self, episodes: list[_Episode], horizon: int, include_future: bool, offsets: tuple[int, ...], action_offset: int
+    ):
+        self.action_offset = action_offset
         self.episode_ids = tuple(episode.index for episode in episodes)
         self._episodes = episodes
         self._horizon = horizon
@@ -312,8 +323,9 @@ def make_datasets(
     history_length: int = 1,
     history_stride: int = 2,
     action_hz: int | None = None,
+    stats: dict[str, Tensor] | None = None,
 ) -> tuple[_Windows, _Windows, dict[str, Tensor]]:
-    """Split usable episodes within each task and compute moments from train frames only."""
+    """Split by episode within each task, optionally sharing the primary dataset's normalization."""
     if horizon < 1 or not 0 <= val_fraction < 1:
         raise ValueError("horizon must be positive and val_fraction must be in [0, 1)")
     offsets = _history_offsets(history_length, history_stride, action_hz)
@@ -335,10 +347,16 @@ def make_datasets(
         raise ValueError(f"No training episodes in {root}")
     train.sort(key=lambda episode: episode.index)
     val.sort(key=lambda episode: episode.index)
-    state_mean, state_std = _moments(episode.state for episode in train)
-    action_mean, action_std = _moments(cast(Tensor, episode.actions) for episode in train)
-    stats = {"state_mean": state_mean, "state_std": state_std, "action_mean": action_mean, "action_std": action_std}
-    return _Windows(train, horizon, include_future, offsets), _Windows(val, horizon, include_future, offsets), stats
+    if stats is None:
+        state_mean, state_std = _moments(episode.state for episode in train)
+        action_mean, action_std = _moments(cast(Tensor, episode.actions) for episode in train)
+        stats = {"state_mean": state_mean, "state_std": state_std, "action_mean": action_mean, "action_std": action_std}
+    offset = _action_offset(info)
+    return (
+        _Windows(train, horizon, include_future, offsets, offset),
+        _Windows(val, horizon, include_future, offsets, offset),
+        stats,
+    )
 
 
 def make_world_eval_windows(
