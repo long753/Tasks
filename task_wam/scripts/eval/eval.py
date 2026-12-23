@@ -16,11 +16,10 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import numpy as np
 import torch
+from progress import EvalProgress
 
-from task_wam.cadence import CONTROL_HZ
-from task_wam.flow import _euler
-from task_wam.policy import ObservationHistory, WAMPolicy, control_actions
-from task_wam.progress import EvalProgress
+from task_wam.data import CONTROL_HZ, denormalize_actions
+from task_wam.policy import ObservationHistory, WAMPolicy
 
 if TYPE_CHECKING:
     from gymnasium.spaces import Box
@@ -143,17 +142,12 @@ def observation_fingerprint(images: torch.Tensor, state: torch.Tensor) -> str:
     return digest.hexdigest()
 
 
-class _GoalUnavailable(Exception):
-    """The oracle cannot align the current observation to its reference."""
-
-
 class _RolloutResult(TypedDict):
     success: int
     steps: int
     replans: int
     total_replan_ms: float
     initial_observation_sha256: str | None
-    alignment_lost: bool
 
 
 def rollout_policy(
@@ -167,18 +161,10 @@ def rollout_policy(
     ode_steps: int,
     budget: int,
     video: Path | None,
-    goal_samples: int = 1,
-    oracle_goal: Callable[[dict, int], torch.Tensor | None] | None = None,
 ) -> _RolloutResult:
-    model = policy.model
-    world = model.world
-    if world is None and (goal_samples != 1 or oracle_goal is not None):
-        raise ValueError("Subgoal comparisons require a World Model")
     replan_steps = min(REPLAN_ACTIONS, policy.control_horizon)
     history = ObservationHistory(policy, replan_steps)
-    action_rng, first_world_rng, extra_world_rng = (
-        torch.Generator(device=policy.device).manual_seed(3 * seed + offset) for offset in range(3)
-    )
+    action_rng = torch.Generator(device=policy.device).manual_seed(3 * seed)
     elapsed_ms = 0.0
     replans = 0
     initial = ""
@@ -190,60 +176,21 @@ def rollout_policy(
         images, state = policy_inputs(observation, processor)
         if step == 0:
             initial = observation_fingerprint(images, state)
-        goal = None
-        if oracle_goal is not None:
-            goal = oracle_goal(observation, step)
-            if goal is None:
-                raise _GoalUnavailable(step)
-        raw, current, proprio = history.observe(images, state, step / CONTROL_HZ)
-        world_context = None
-        if world is not None and goal is None and not goal_samples:
-            goal = raw
-        if world is not None and (goal is None or model.shared_fusion):
-            world_context = world.condition(current, proprio, text)
-            if goal is None:
-                context = world_context
-                shape = (1, world.tokens, world.channels)
-                # The single and mean arms share their first draw; neither stream advances the action RNG.
-                noise = torch.randn(shape, device=policy.device, dtype=torch.float32, generator=first_world_rng)
-                if goal_samples > 1:
-                    extra = torch.randn(
-                        (goal_samples - 1, *shape[1:]),
-                        device=policy.device,
-                        dtype=torch.float32,
-                        generator=extra_world_rng,
-                    )
-                    noise = torch.cat((noise, extra))
-                    context = context.expand(goal_samples, -1, -1)
-                prediction = _euler(world, noise, context, ode_steps)
-                if goal_samples > 1:
-                    prediction = prediction.mean(dim=0, keepdim=True)
-                goal = prediction.reshape_as(current)
-
-        action = model.action
-        context = model.action_context(current, proprio, text, goal, world_context)
-        noise = torch.randn(
-            (1, action.tokens, action.channels), device=policy.device, dtype=torch.float32, generator=action_rng
-        )
-        chunk = _euler(action, noise, context, ode_steps)
+        current, proprio = history.observe(images, state, step / CONTROL_HZ)
+        chunk = policy.sample_actions(current, proprio, text, ode_steps, generator=action_rng)
         count = min(replan_steps, budget - step)
-        actions = control_actions(chunk[0], policy.stats, model.action_hz, count).cpu().numpy()
+        actions = denormalize_actions(chunk[0, :count], policy.stats).cpu().numpy()
         elapsed_ms += (perf_counter() - start) * 1000
         replans += 1
         return actions
 
-    alignment_lost = False
-    try:
-        success, steps = run_episode(env, episode, seed, budget, next_actions, video)
-    except _GoalUnavailable as exc:
-        success, steps, alignment_lost = False, int(exc.args[0]), True
+    success, steps = run_episode(env, episode, seed, budget, next_actions, video)
     return {
         "success": int(success),
         "steps": steps,
         "replans": replans,
         "total_replan_ms": elapsed_ms,
         "initial_observation_sha256": initial,
-        "alignment_lost": alignment_lost,
     }
 
 
@@ -349,7 +296,6 @@ def main() -> None:
                         "replans": 0,
                         "total_replan_ms": 0.0,
                         "initial_observation_sha256": None,
-                        "alignment_lost": False,
                     }
                 else:
                     result = rollout_policy(

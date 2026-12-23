@@ -2,32 +2,29 @@ dataset: datasets/lerobot_libero
 seed: 42
 val_fraction: 0.1
 encoders:
-  # vision_model: models/DINOv3-ViT-S
   vision_model: models/DINOv3-ViT-S-plus
-  # vision_model: models/DINOv3-ViT-B
-  # vision_model: models/DINOv3-ViT-L
   text_model: models/MiniLM-L6-v2
 model:
   horizon: 8
-  action_hz: 20  # 每行原始动作对应一个控制步，不按视频帧率重采样
+  main_horizon: 12
+  wrist_horizon: 4
   history_length: 5
   history_stride: 2  # 20 Hz 控制步，间隔 100 ms
   width: 384
-  world_depth: 6
-  action_depth: 4
-  shared_fusion: true
+  depth: 8
 training:
-  output: outputs/wam
+  output: outputs/v3_wam
   device: cuda
   steps: 20000
   batch_size: 16
   workers: 4
   lr: 0.0001
   temporal_lr: 0.0001
-  vision_lr: 0.0 
+  vision_lr: 3.0e-6
   ema_momentum: 0.996
   action_weight: 1.0
-  world_weight: 1.0
+  main_weight: 0.15
+  wrist_weight: 0.15
   log_every: 50
   val_every: 500
   val_batches: 8

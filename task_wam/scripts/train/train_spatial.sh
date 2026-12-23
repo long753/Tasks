@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
 batch=${BATCH_SIZE:-4}
-root="outputs/train_gated_spatial_20hz_s30k_ft10k_b${batch}"
+root="outputs/v3_spatial_s30k_ft10k_b${batch}"
 static="$root/static"
 dynamic="$root/dynamic"
 train=(uv run --locked scripts/train/train.py --task-index {30..39}

@@ -12,7 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from task_wam.data import _task_names
+from task_wam.data import task_names
 
 SUITES = ("libero_10", "libero_goal", "libero_object", "libero_spatial")
 CAMERAS = {
@@ -22,7 +22,7 @@ CAMERAS = {
 
 
 def _prepare(source: Path, reference: Path, output: Path):
-    tasks = {text: index for index, text in _task_names(reference).items()}
+    tasks = {text: index for index, text in task_names(reference).items()}
     benchmark = json.loads((source / "provenance/benchmark_selection_1800.json").read_text())
     excluded = {item["item_id"] for item in benchmark["episodes"]}
     seen = set()

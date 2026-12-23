@@ -1,5 +1,17 @@
 # 变更记录
 
+## `src` 模块精简与 V3 单一架构整理
+
+- 移除历史兼容包袱（V1/V2 旧版 `WAM`、10Hz `cadence` 动作合并拆分、`joint_views` 联合补丁编码），`src/task_wam/` 收敛为 5 个顶层模块：`encoders.py`、`flow.py`、`model.py`、`data.py`、`policy.py`（总代码量减半至 ~680 行），公开数据读取与归一化接口。
+- `serve_wam.py` 与评测进度条 `progress.py` 归位至 `scripts/eval/`，同步精简训练、评测与离线诊断脚本。
+
+## V3 多跨度联合训练
+
+- `scripts/train/train.py` 默认使用独立双视角视觉编码（`joint_views: false`）与 384 维、8 层的 Generation Expert：干净观测条件经融合后通过独立交叉注意力提供给流匹配主干，未来视觉增加独立线性输入/输出投影（解耦 `vision_dim=256` 与 `width=384`），训练时联合预测未来 12 步主相机特征、4 步腕部特征（权重各 0.15）和 8 步动作（权重 1.0）。轨迹末尾仅使用有效标签。
+- 静态和动态评测对 V3 只生成动作；V1/V2 检查点仍可评测，不能用于 V3 续训。训练日志分别记录三个分支的损失和仅采样动作的验证误差。
+- `bash scripts/train/train_v3_spatial_3090.sh` 仅训练静态 Spatial，GPU 5、6、7 各 32 条。最多 4500 步，每 500 步保留检查点；每次启动约 55 分钟后提前保存退出，预留收尾时间，整次限时一小时。支持 `--dry-run` 和 `last.pt` 续训。
+- `bash scripts/train/train_v3_spatial_b32_3090.sh` 使用 GPU 6、7 各 16 条（全局 batch 32），训练 Spatial 至 20000 步，保留 10000 步与最终检查点（`outputs/v3_spatial_b32/`），支持从 `last.pt` 续训。
+
 ## 视觉编码器诊断
 
 - `bash scripts/eval/diagnose_encoder.sh` 对比原始 DINOv3 与 40k、90k、100k 编码器投影前后的状态解码、时间连续性和 Top-5 检索，结果保存在 `outputs/encoder_diagnostics/`。

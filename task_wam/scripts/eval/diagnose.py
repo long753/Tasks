@@ -1,4 +1,4 @@
-"""Offline feature, generalization and subgoal diagnostics for static LIBERO WAM checkpoints."""
+"""Offline feature and generalization diagnostics for static LIBERO WAM checkpoints."""
 
 import argparse
 import json
@@ -13,25 +13,34 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from task_wam.data import _history_offsets, _layout, _load_episodes, _task_names, _window_observations
-from task_wam.flow import _euler
-from task_wam.model import WAM
-from task_wam.policy import normalize_actions, normalize_state
-from task_wam.representation import GRID_SIZE, Representations
+from task_wam.data import (
+    dataset_layout,
+    history_offsets,
+    load_episodes,
+    normalize_actions,
+    normalize_state,
+    task_names,
+    window_observations,
+)
+from task_wam.encoders import GRID_SIZE, Representations
+from task_wam.model import future_targets
+from task_wam.policy import load_model
 
 # LeRobot task_index 的顺序不同于仿真器内部的 task_id。
 SUITES = ("long", "goal", "object", "spatial")
 VIEWS = ("main", "wrist")
-LOSSES = ("world_fm", "action_fm", "true_goal_mse", "predicted_goal_mse")
+LOSSES = ("action_fm", "main_fm", "wrist_fm", "action_sample_mse")
 
 
 class _Windows(Dataset):
     def __init__(self, root, checkpoint, samples, seed):
         config = checkpoint["model_config"]
         self.horizon = config["horizon"]
-        self.offsets = _history_offsets(config["history_length"], config["history_stride"], config["action_hz"])
-        info, rows = _layout(root, video=True)
-        tasks = _load_episodes(root, info, rows, _task_names(root), None, action_hz=config["action_hz"])
+        self.future = (config["main_horizon"], config["wrist_horizon"])
+        span = max(self.horizon - 1, *self.future)
+        self.offsets = history_offsets(config["history_length"], config["history_stride"])
+        info, rows = dataset_layout(root, video=True)
+        tasks = load_episodes(root, info, rows, task_names(root), None)
         self.windows = []
         self.groups = []
         for split in ("train", "val"):
@@ -39,14 +48,14 @@ class _Windows(Dataset):
             for suite_id, suite in enumerate(SUITES):
                 start = len(self.windows)
                 for task in range(10 * suite_id, 10 * suite_id + 10):
-                    episodes = [e for e in tasks[task] if e.index in ids and len(e.times) > self.horizon]
+                    episodes = [e for e in tasks[task] if e.index in ids and len(e.times) > span]
                     if not episodes:
                         continue
                     # 每个任务等权，轮流选择轨迹；沿轨迹进度分层，保证动作和未来帧完整。
                     random.Random(seed + task).shuffle(episodes)
                     for i in range(samples):
                         episode = episodes[i % len(episodes)]
-                        t = int((i + 0.5) * (len(episode.times) - self.horizon) / samples)
+                        t = int((i + 0.5) * (len(episode.times) - span) / samples)
                         self.windows.append((episode, t))
                 if len(self.windows) > start:
                     self.groups.append((split, suite, start, len(self.windows)))
@@ -56,9 +65,10 @@ class _Windows(Dataset):
 
     def __getitem__(self, index):
         episode, t = self.windows[index]
-        end = t + self.horizon
-        item = _window_observations(episode, t, end, self.offsets)
-        item["actions"] = episode.actions[t:end]
+        targets = (t + self.future[0], t + self.future[1])
+        item = window_observations(episode, t, targets, self.offsets)
+        assert episode.actions is not None
+        item["actions"] = episode.actions[t : t + self.horizon]
         return item
 
 
@@ -91,30 +101,25 @@ def _measure(model, encoders, stats, batch, text, args):
     state = normalize_state(batch["state"].to(device), stats)
     history = [batch[k].to(device) for k in ("times", "valid") if k in batch]
     images, proprio = model.observe(raw, state, *history)
-    context = model.world.condition(images, proprio, text)
+    context = model.condition(images, proprio, text)
     fusion = context[:, : 2 * GRID_SIZE**2].unflatten(1, (2, GRID_SIZE**2))
     features = {"encoder": current, "temporal": images, "fusion": fusion}
-    target = encoders.future_images(batch["future_images"].to(device))
     actions = normalize_actions(batch["actions"].to(device), stats)
-    teacher = model.action_context(images, proprio, text, target, context)
 
-    # 复用训练时的速度场损失。每个窗口重复独立采样，降低单次 FM 时间和噪声的影响。
     def repeat(x):
         return x.repeat_interleave(args.draws, dim=0) if args.draws > 1 else x
 
-    context, teacher, actions = map(repeat, (context, teacher, actions))
-    world_fm = model.world.loss(repeat(target.flatten(1, 2)), context)
-    action_fm = model.action.loss(actions, teacher)
-    future = model.sample_future(context, args.ode_steps)
-    if model.shared_fusion:
-        predicted = model.action.with_goal(context, future)
-    else:
-        predicted = model.action_context(repeat(images), repeat(proprio), repeat(text), future, context)
-    # 只改变目标，两个动作分支使用相同的初始噪声。
-    noise = torch.randn_like(actions)
-    true_mse = F.mse_loss(_euler(model.action, noise, teacher, args.ode_steps), actions)
-    pred_mse = F.mse_loss(_euler(model.action, noise, predicted, args.ode_steps), actions)
-    return features, torch.stack((world_fm, action_fm, true_mse, pred_mse))
+    target = repeat(future_targets(encoders, batch["future_images"].to(device)))
+    context, actions = repeat(context), repeat(actions)
+    sums, counts = model.loss_sums(
+        context,
+        actions,
+        target,
+        torch.ones(actions.shape[:2], device=device, dtype=torch.bool),
+        repeat(batch["future_valid"].to(device)),
+    )
+    mse = F.mse_loss(model.sample_actions(context, args.ode_steps), actions)
+    return features, torch.cat((sums / counts, mse.view(1)))
 
 
 def _load(path):
@@ -124,9 +129,7 @@ def _load(path):
 @torch.inference_mode()
 def _evaluate(checkpoint, loader, windows, reference, args):
     device = args.device
-    model = WAM(**checkpoint["model_config"])
-    model.load_state_dict(checkpoint["model"])
-    model.to(device).eval()
+    model = load_model(checkpoint).to(device).eval()
     encoders = Representations.from_checkpoint(checkpoint, with_target=True).to(device).eval()
     stats = {k: v.to(device) for k, v in checkpoint["stats"].items()}
     results = []
@@ -185,29 +188,25 @@ def _report(table, output):
     fig.suptitle("Validation features | Effective rank and variance")
     fig.savefig(output / "feature_collapse.png", dpi=150)
 
-    for name, metrics, title in (
-        ("overfitting", LOSSES[:2], "Flow matching loss"),
-        ("goal_dependency", LOSSES[2:], "Normalized action MSE"),
-    ):
-        fig = Figure(figsize=(14, 6), layout="constrained")
-        suites = list(reversed(table.suite.unique()))
-        axes = fig.subplots(2, len(suites), sharex=True, sharey="row")
-        for col, suite in enumerate(suites):
-            for row, metric in enumerate(metrics):
-                ax = axes[row, col]
-                for split in ("train", "val"):
-                    data = table[(table.suite == suite) & (table.split == split)]
-                    ax.plot(data.step / 1000, data[metric], "o-", label=split)
-                ax.grid(alpha=0.2)
-                if not col:
-                    ax.set_ylabel(metric)
-                if not row:
-                    ax.set_title(suite)
-                else:
-                    ax.set_xlabel("Step (k)")
-        axes[0, 0].legend()
-        fig.suptitle(title)
-        fig.savefig(output / f"{name}.png", dpi=150)
+    fig = Figure(figsize=(14, 3 * len(LOSSES)), layout="constrained")
+    suites = list(reversed(table.suite.unique()))
+    axes = fig.subplots(len(LOSSES), len(suites), sharex=True, sharey="row")
+    for col, suite in enumerate(suites):
+        for row, metric in enumerate(LOSSES):
+            ax = axes[row, col]
+            for split in ("train", "val"):
+                data = table[(table.suite == suite) & (table.split == split)]
+                ax.plot(data.step / 1000, data[metric], "o-", label=split)
+            ax.grid(alpha=0.2)
+            if not col:
+                ax.set_ylabel(metric)
+            if not row:
+                ax.set_title(suite)
+            if row == len(LOSSES) - 1:
+                ax.set_xlabel("Step (k)")
+    axes[0, 0].legend()
+    fig.suptitle("Generation Expert | Flow matching and normalized action MSE")
+    fig.savefig(output / "overfitting.png", dpi=150)
 
 
 def main():
@@ -253,7 +252,7 @@ def main():
         "batch_size": args.batch_size,
         "windows_sha256": sha256(str([(e.index, t) for e, t in windows.windows]).encode()).hexdigest(),
     }
-    reference = Representations(**first["encoders"]).to(args.device).eval()
+    reference = Representations.from_checkpoint({"encoders": first["encoders"]}).to(args.device).eval()
     rows, baseline = [], {}
     for path in args.checkpoint:
         checkpoint = first if path == args.checkpoint[0] else _load(path)

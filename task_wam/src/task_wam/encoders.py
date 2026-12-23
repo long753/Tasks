@@ -48,7 +48,10 @@ class Representations(nn.Module):
 
     @classmethod
     def from_checkpoint(cls, checkpoint: dict, *, with_target: bool = False) -> "Representations":
-        encoders = cls(**checkpoint["encoders"])
+        config = dict(checkpoint["encoders"])
+        if config.pop("joint_views", False):
+            raise ValueError("Unsupported joint_views checkpoint")
+        encoders = cls(**config)
         encoders.load_vision(checkpoint, with_target=with_target)
         return encoders
 
@@ -73,27 +76,28 @@ class Representations(nn.Module):
 
     def images(self, pixels: Tensor) -> Tensor:
         """Encode [B, (K,), 2, 3, H, W] as [B, (K,), 2, 16, D]."""
-        return self._images(pixels, self.vision)
+        return self.image_features(pixels)[1]
 
     @torch.no_grad()
     def future_images(self, pixels: Tensor) -> Tensor:
-        return self._images(pixels, self.vision if self.target_vision is None else self.target_vision)
+        return self.image_features(pixels, target=True)[1]
 
-    def _images(self, pixels: Tensor, vision: "PreTrainedModel") -> Tensor:
+    def image_features(self, pixels: Tensor, *, target: bool = False) -> tuple[Tensor, Tensor]:
+        """Return per-camera patch grids before and after projection in one pass."""
+        vision = self.target_vision if target and self.target_vision is not None else self.vision
         values = self.processor(
             pixels.flatten(0, -4), input_data_format="channels_first", return_tensors="pt", device=vision.device
         )["pixel_values"]
         height = values.size(-2) // self.patch_size[0]
         width = values.size(-1) // self.patch_size[1]
-        tokens = vision(pixel_values=values).last_hidden_state
-        # Both DINO families prepend CLS and any registers; use the actual patch count.
-        grid = tokens[:, -(height * width) :].transpose(1, 2).unflatten(-1, (height, width))
+        # DINO prepends CLS and register tokens; slice the actual spatial patch count.
+        tokens = vision(pixel_values=values).last_hidden_state[:, -(height * width) :]
+        grid = tokens.transpose(1, 2).unflatten(-1, (height, width))
         with torch.autocast(device_type=grid.device.type, enabled=False):
-            patches = F.adaptive_avg_pool2d(grid.float(), GRID_SIZE).flatten(2).transpose(1, 2)
-            if self.projection is not None:
-                patches = patches @ self.projection.float()
+            pooled = F.adaptive_avg_pool2d(grid.float(), GRID_SIZE).flatten(2).transpose(1, 2)
+            patches = pooled if self.projection is None else pooled @ self.projection.float()
             patches = F.normalize(patches, dim=-1).mul_(math.sqrt(self.image_dim))
-        return patches.unflatten(0, pixels.shape[:-3])
+        return pooled.unflatten(0, pixels.shape[:-3]), patches.unflatten(0, pixels.shape[:-3])
 
     @torch.no_grad()
     def text(self, tasks: list[str]) -> Tensor:

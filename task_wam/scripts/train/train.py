@@ -1,4 +1,4 @@
-"""Jointly train the world model and action expert on local LIBERO demonstrations."""
+"""Train the V3 action and dual-horizon visual generation expert on LIBERO."""
 
 import argparse
 import json
@@ -6,7 +6,7 @@ import os
 from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
-from typing import TypedDict
+from time import time
 
 import torch
 import torch.distributed as dist
@@ -17,26 +17,12 @@ from torch.utils.data import BatchSampler, ConcatDataset, DataLoader, RandomSamp
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-from task_wam.data import make_datasets
+from task_wam.data import make_datasets, normalize_actions, normalize_state
+from task_wam.encoders import Representations
 from task_wam.flow import masked_mse
-from task_wam.model import WAM
-from task_wam.policy import normalize_actions, normalize_state
-from task_wam.representation import Representations
+from task_wam.model import GenerationExpert, future_targets
 
-
-class _ModelConfig(TypedDict):
-    mode: str
-    vision_dim: int
-    text_dim: int
-    horizon: int
-    width: int
-    world_depth: int
-    action_depth: int
-    world_context_fusion: bool
-    shared_fusion: bool
-    action_hz: int | None
-    history_length: int
-    history_stride: int
+BRANCHES = ("action", "main", "wrist")
 
 
 def parse_args():
@@ -46,7 +32,6 @@ def parse_args():
     parser.add_argument("--mix-dataset", help="Draw half of every batch from this second dataset")
     parser.add_argument("--task-index", type=int, nargs="+", help="Select dataset task indices (default: all tasks)")
     parser.add_argument("--vision-model", help="Hugging Face ID or local pretrained checkpoint directory")
-    parser.add_argument("--world-context-fusion", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--history-length", type=int, help="Frames including current; 1 disables temporal fusion")
     parser.add_argument("--history-stride", type=int, help="History spacing in 20 Hz control ticks")
     source = parser.add_mutually_exclusive_group()
@@ -54,7 +39,13 @@ def parse_args():
     source.add_argument("--init-from", type=Path, help="Start a new run with checkpoint weights and a new optimizer")
     parser.add_argument("--device")
     parser.add_argument("--output")
-    parser.add_argument("--keep-every", type=int, help="Keep a numbered checkpoint every N steps in addition to last.pt")
+    saving = parser.add_mutually_exclusive_group()
+    saving.add_argument(
+        "--keep-every", type=int, help="Keep a numbered checkpoint every N steps in addition to last.pt"
+    )
+    saving.add_argument("--save-final-only", action="store_true", help="Write last.pt only at the end of training")
+    parser.add_argument("--stop-at", type=int, help="Save and finish at this Unix timestamp, even before --steps")
+    parser.add_argument("--val-batch-size", type=int, help="Single-process validation batch (default: global batch)")
     for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps"):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "temporal-lr", "vision-lr", "ema-momentum"):
@@ -80,13 +71,9 @@ def parse_args():
             config["training"][name] = value
     if args.vision_model is not None:
         config["encoders"]["vision_model"] = args.vision_model
-    for key in ("world_context_fusion", "history_length", "history_stride"):
+    for key in ("history_length", "history_stride"):
         if (value := getattr(args, key)) is not None:
             config["model"][key] = value
-    if args.world_context_fusion is False:
-        config["model"]["shared_fusion"] = False
-    config["model"].setdefault("history_length", 1)
-    config["model"].setdefault("history_stride", 2)
     if min(config["model"]["history_length"], config["model"]["history_stride"]) < 1:
         parser.error("history length and stride must be positive")
     options = config["training"]
@@ -100,12 +87,16 @@ def parse_args():
     for name in ("steps", "batch_size", "val_batches", "ode_steps", "log_every", "val_every"):
         if options[name] < 1:
             parser.error(f"{name} must be positive")
+    if args.val_batch_size is not None and args.val_batch_size < 1:
+        parser.error("--val-batch-size must be positive")
     if args.keep_every is not None and (args.keep_every < 1 or args.keep_every % options["val_every"]):
         parser.error("--keep-every must be a positive multiple of val_every")
     if args.mix_dataset and options["batch_size"] % 2:
         parser.error("--mix-dataset requires an even batch size")
-    if options["workers"] < 0 or config["model"]["horizon"] < 1:
-        parser.error("workers must be nonnegative and horizon must be positive")
+    if options["workers"] < 0:
+        parser.error("workers must be nonnegative")
+    if min(config["model"][k] for k in ("horizon", "main_horizon", "wrist_horizon", "depth")) < 1:
+        parser.error("horizons and depth must be positive")
     return args, config
 
 
@@ -147,7 +138,7 @@ def batches(dataset, options, device, seed, *, cursor=0, rank=0, world_size=1):
     ), count
 
 
-def encode(batch, encoders, stats, device):
+def encode(batch, model, encoders, stats, device):
     images = encoders.images(batch["images"].to(device, non_blocking=True))
     times = valid = None
     if "times" in batch:
@@ -156,9 +147,12 @@ def encode(batch, encoders, stats, device):
     state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
     text = encoders.text(batch["task"])
     actions = normalize_actions(batch["actions"].to(device, non_blocking=True), stats)
-    future = encoders.future_images(batch["future_images"].to(device, non_blocking=True))
+    future = future_targets(encoders, batch["future_images"].to(device, non_blocking=True))
     action_valid = batch["action_valid"].to(device, non_blocking=True)
-    return images, state, text, actions, future, times, valid, action_valid
+    future_valid = batch["future_valid"].to(device, non_blocking=True)
+    current, proprio = model.observe(images, state, times, valid)
+    context = model.condition(current, proprio, text)
+    return context, actions, future, action_valid, future_valid, images[:, -1] if times is not None else images
 
 
 class _TrainingStep(torch.nn.Module):
@@ -172,7 +166,15 @@ class _TrainingStep(torch.nn.Module):
         self.device = device
 
     def forward(self, batch):
-        return self.model.loss(*encode(batch, self.encoders, self.stats, self.device))
+        context, actions, future, action_valid, future_valid, _ = encode(
+            batch, self.model, self.encoders, self.stats, self.device
+        )
+        sums, counts = self.model.loss_sums(context, actions, future, action_valid, future_valid)
+        # 有效标签数量因轨迹末尾而异。DDP 会平均梯度，故按全局有效数折算每卡损失。
+        if dist.is_initialized():
+            dist.all_reduce(counts)
+            sums = sums * dist.get_world_size()
+        return sums / counts.clamp_min(1)
 
 
 @torch.no_grad()
@@ -193,7 +195,8 @@ def validate(model, encoders, dataset, stats, device, options, seed, *, vision_r
     steps = options["ode_steps"]
     devices = [device] if device.type == "cuda" else []
     loader, _ = batches(dataset, options, device, seed)
-    sums, counts = {}, {}
+    sums = torch.zeros(4, device=device)
+    counts = torch.zeros(4, device=device)
     visual_features = []
     with torch.random.fork_rng(devices), torch.autocast(device.type, torch.bfloat16, enabled=bool(devices)):
         torch.random.default_generator.manual_seed(seed)
@@ -201,30 +204,22 @@ def validate(model, encoders, dataset, stats, device, options, seed, *, vision_r
             with torch.cuda.device(device):
                 torch.cuda.manual_seed(seed)
         for batch in islice(loader, options["val_batches"]):
-            images, state, text, actions, future, times, valid, action_valid = encode(batch, encoders, stats, device)
-            current = images[:, -1] if times is not None else images
+            context, actions, future, action_valid, future_valid, current = encode(
+                batch, model, encoders, stats, device
+            )
             if vision_reference is not None:
                 visual_features.append(current)
-            images, proprio = model.observe(images, state, times, valid)
-            context = model.world.condition(images, proprio, text)
-            prediction = model.sample_future(context, steps)
-            values = {
-                "world_sample_mse": F.mse_loss(prediction.float(), future.float()),
-                "copy_current_mse": F.mse_loss(current.float(), future.float()),
-            }
-            if len(actions) > 1:
-                with torch.random.fork_rng(devices):
-                    shuffled_context = model.action_context(images, proprio, text, future.roll(1, dims=0), context)
-                    shuffled = model.action.sample(shuffled_context, steps)
-                values["shuffled_goal_action_mse"] = masked_mse(shuffled, actions, action_valid)
-            teacher_context = model.action_context(images, proprio, text, future, context)
-            sampled = model.action.sample(teacher_context, steps)
-            values["teacher_goal_action_mse"] = masked_mse(sampled, actions, action_valid)
-            for name, value in values.items():
-                count = len(actions)
-                sums[name] = sums.get(name, 0.0) + value.item() * count
-                counts[name] = counts.get(name, 0) + count
-    scores = {name: total / counts[name] for name, total in sums.items()}
+            errors, valid = model.loss_sums(context, actions, future, action_valid, future_valid)
+            sums[:3] += errors
+            counts[:3] += valid
+            # 与部署一致，只对动作积分，不使用未来图像或真实动作作为条件。
+            sampled = model.sample_actions(context, steps)
+            sums[3] += masked_mse(sampled, actions, action_valid) * len(actions)
+            counts[3] += len(actions)
+    names = ("action_fm", "main_fm", "wrist_fm", "action_sample_mse")
+    scores = {
+        name: total / count for name, total, count in zip(names, sums.tolist(), counts.tolist(), strict=True) if count
+    }
     if vision_reference is not None:
         features = torch.cat(visual_features)
         scores.update(
@@ -247,17 +242,9 @@ def _save_loss_curves(metrics_path: Path) -> None:
             history[phase][step] = row
     ordered = {phase: sorted(rows.items()) for phase, rows in history.items()}
     panels = (
-        ("train", "Training FM loss", {"loss": "Total", "world": "World Model", "action": "Action Expert"}),
-        (
-            "val",
-            "World Model validation",
-            {"world_sample_mse": "Sampled future", "copy_current_mse": "Copy current"},
-        ),
-        (
-            "val",
-            "Action Expert validation",
-            {"teacher_goal_action_mse": "True future goal", "shuffled_goal_action_mse": "Shuffled goal"},
-        ),
+        ("train", "Training FM loss", {"loss": "Total", "action": "Action", "main": "Main", "wrist": "Wrist"}),
+        ("val", "Validation FM loss", {"action_fm": "Action", "main_fm": "Main", "wrist_fm": "Wrist"}),
+        ("val", "Action-only sampling", {"action_sample_mse": "Normalized action MSE"}),
     )
     figure = Figure(figsize=(9, 8), layout="constrained")
     FigureCanvasAgg(figure)
@@ -267,12 +254,29 @@ def _save_loss_curves(metrics_path: Path) -> None:
             points = [(step, row[name]) for step, row in ordered[phase] if name in row]
             if points:
                 axis.plot(*zip(*points, strict=True), ".-", label=label, markersize=3, linewidth=1.2)
-        axis.set(title=title, ylabel="Loss" if phase == "train" else "MSE")
+        axis.set(title=title, ylabel="MSE" if "action_sample_mse" in labels else "Loss")
         axis.grid(alpha=0.25)
         if axis.lines:
             axis.legend()
     axes[-1].set_xlabel("Optimizer step")
     figure.savefig(metrics_path.with_name("loss_curves.png"), dpi=150)
+
+
+def _step_events(step, options, expired, save_final_only):
+    final = step == options["steps"] or expired
+    validate_now = not expired and (final or step % options["val_every"] == 0)
+    save_now = final or (validate_now and not save_final_only)
+    return final, validate_now, save_now
+
+
+def _deadline_reached(stop_at: int, device: torch.device) -> bool:
+    expired = time() >= stop_at
+    if not dist.is_initialized():
+        return expired
+    # All ranks must enter the final checkpoint collectives on the same step.
+    flag = torch.tensor(int(expired), device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    return bool(flag.item())
 
 
 def main():
@@ -306,17 +310,17 @@ def _train(args, config, device, rank, world_size):
     seed = config["seed"]
     torch.manual_seed(seed)
 
-    # 按轨迹划分训练集和验证集；每个训练窗口都包含真实未来帧。
+    # 保留轨迹末尾的动作，两个未来视角按各自的预测跨度判断是否有效。
     def load_windows(root, stats=None):
         return make_datasets(
             root,
             model_options["horizon"],
             seed,
             config["val_fraction"],
+            (model_options["main_horizon"], model_options["wrist_horizon"]),
             task_indices=args.task_index,
             history_length=model_options["history_length"],
             history_stride=model_options["history_stride"],
-            action_hz=model_options.get("action_hz"),
             stats=stats,
         )
 
@@ -325,24 +329,11 @@ def _train(args, config, device, rank, world_size):
         raise SystemExit("No held-out windows; reserve at least one validation episode.")
     split = {"train": list(train.episode_ids), "val": list(val.episode_ids)}
 
-    # MiniLM 始终冻结；视觉编码器默认冻结，可启用全量微调和 EMA 目标。
+    # 训练时用 EMA 骨干产生未来视觉标签，文本编码器始终冻结。
     encoders = Representations(**encoder_config).to(device).eval()
-    model_config: _ModelConfig = {
-        "mode": "wam",
-        "vision_dim": encoders.image_dim,
-        "text_dim": encoders.text_dim,
-        "horizon": model_options["horizon"],
-        "width": model_options["width"],
-        "world_depth": model_options["world_depth"],
-        "action_depth": model_options["action_depth"],
-        "world_context_fusion": model_options.get("shared_fusion", False)
-        or model_options.get("world_context_fusion", False),
-        "shared_fusion": model_options.get("shared_fusion", False),
-        "action_hz": model_options.get("action_hz"),
-        "history_length": model_options["history_length"],
-        "history_stride": model_options["history_stride"],
-    }
-    model = WAM(**model_config).to(device)
+    model_config = dict(model_options, vision_dim=encoders.image_dim, text_dim=encoders.text_dim)
+    model = GenerationExpert(**model_config).to(device)
+    weights = torch.tensor([options[f"{name}_weight"] for name in BRANCHES], device=device)
     tune_vision = options["vision_lr"] > 0
     visual_training = {name: options[name] for name in ("vision_lr", "ema_momentum")} if tune_vision else None
     run_config = {"seed": seed, "batch_size": options["batch_size"], "dataset": config["dataset"]}
@@ -359,32 +350,14 @@ def _train(args, config, device, rank, world_size):
     source = args.resume or args.init_from
     checkpoint = torch.load(source, map_location="cpu", weights_only=True, mmap=True) if source else None
     if checkpoint is not None:
-        saved_model_config = {
-            "world_context_fusion": False,
-            "shared_fusion": False,
-            "action_hz": None,
-            "history_length": 1,
-            "history_stride": 2,
-            **checkpoint["model_config"],
-        }
-        added = []
-        if args.init_from is not None:
-            if model_config["world_context_fusion"] and not saved_model_config["world_context_fusion"]:
-                saved_model_config["world_context_fusion"] = True
-                added.append("world.context_fusion.")
-            if model.temporal is not None and saved_model_config["history_length"] == 1:
-                saved_model_config.update(history_length=model.history_length, history_stride=model.history_stride)
-                added.append("temporal.")
-        if (model_config, encoder_config) != (saved_model_config, checkpoint["encoders"]):
-            raise SystemExit("Checkpoint initialization requires matching model and encoders.")
+        saved_model = {k: v for k, v in checkpoint["model_config"].items() if k != "action_hz"}
+        saved_encoders = {k: v for k, v in checkpoint["encoders"].items() if k != "joint_views"}
+        if checkpoint["encoders"].get("joint_views") or (model_config, encoder_config) != (saved_model, saved_encoders):
+            raise SystemExit("V3 training requires a matching V3 model and encoder checkpoint.")
         same_dataset = run_config["dataset"] == checkpoint["run_config"]["dataset"]
         if args.resume is not None and (not same_dataset or split != checkpoint["split"]):
             raise SystemExit("Resume requires the original dataset and episode split.")
-        weights = checkpoint["model"]
-        if added:
-            initial = {name: value for name, value in model.state_dict().items() if name.startswith(tuple(added))}
-            weights = initial | weights
-        model.load_state_dict(weights)
+        model.load_state_dict(checkpoint["model"])
         # 混合训练沿用主数据集的归一化，两个来源使用同一套动作和状态坐标。
         if (
             same_dataset
@@ -394,7 +367,8 @@ def _train(args, config, device, rank, world_size):
             stats = checkpoint["stats"]
 
     # 先缓存原始预训练特征，后续验证只比较在线编码器，不再反复加载参考模型。
-    vision_reference = _vision_reference(encoders, val, device, options, seed) if primary and tune_vision else None
+    val_options = dict(options, batch_size=args.val_batch_size or options["batch_size"])
+    vision_reference = _vision_reference(encoders, val, device, val_options, seed) if primary and tune_vision else None
     if checkpoint is not None:
         encoders.load_vision(checkpoint, with_target=tune_vision)
     save_vision = tune_vision or (checkpoint is not None and "vision_online" in checkpoint)
@@ -473,7 +447,8 @@ def _train(args, config, device, rank, world_size):
             for name, value in metrics.items():
                 writer.add_scalar(f"{phase}/{name}", value, step)
 
-        while step < options["steps"]:
+        final = step >= options["steps"]
+        while not final:
             loader, n_batches = batches(
                 train, options, device, seed + epoch, cursor=cursor, rank=rank, world_size=world_size
             )
@@ -481,9 +456,8 @@ def _train(args, config, device, rank, world_size):
             for batch in islice(loader, options["steps"] - step):
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-                    # 动作分支始终以真实未来图像特征为条件。
                     losses = training_step(batch)
-                    total = options["action_weight"] * losses["action"] + losses["world"]
+                    total = torch.dot(weights, losses)
                 total.backward()
                 optimizer.step()
                 if tune_vision:
@@ -491,39 +465,37 @@ def _train(args, config, device, rank, world_size):
                 step += 1
                 cursor += 1
                 progress.update()
-                final = step == options["steps"]
+                expired = args.stop_at is not None and step % 10 == 0 and _deadline_reached(args.stop_at, device)
+                final, validate_now, save_now = _step_events(step, options, expired, args.save_final_only)
                 if step == 1 or step % options["log_every"] == 0 or final:
-                    values = torch.stack([total.detach(), losses["world"].detach(), losses["action"].detach()])
+                    values = losses.detach()
                     if world_size > 1:
                         dist.reduce(values, dst=0)
                     if primary:
-                        loss, world, action = (values / world_size).tolist()
-                        log(step, "train", loss=loss, world=world, action=action)
+                        averages = values / world_size
+                        metrics = dict(zip(BRANCHES, averages.tolist(), strict=True))
+                        log(step, "train", loss=weights.dot(averages).item(), **metrics)
 
-                # 定期验证，并通过替换临时文件保存完整的检查点。
-                if step % options["val_every"] == 0 or final:
+                if validate_now and primary:
+                    scores = validate(
+                        model, encoders, val, device_stats, device, val_options, seed, vision_reference=vision_reference
+                    )
+                    log(step, "val", **scores)
+                    model.train()
+                if validate_now and not save_now and world_size > 1:
+                    dist.barrier()
+                if save_now:
                     rng = torch.get_rng_state(), torch.cuda.get_rng_state(device) if device.type == "cuda" else None
                     states = [None] * world_size if primary else None
                     if world_size > 1:
                         dist.gather_object(rng, states, dst=0)
                         if not primary:
                             dist.barrier()
+                            if final:
+                                break
                             continue
-                    log(
-                        step,
-                        "val",
-                        **validate(
-                            model,
-                            encoders,
-                            val,
-                            device_stats,
-                            device,
-                            options,
-                            seed,
-                            vision_reference=vision_reference,
-                        ),
-                    )
-                    model.train()
+                    if expired:
+                        print(f"达到时间预算，跳过本轮验证并保存第 {step} 步检查点。", flush=True)
                     pending = path.with_suffix(".tmp")
                     torch.save(
                         {
@@ -557,6 +529,8 @@ def _train(args, config, device, rank, world_size):
                         (output / f"step_{step}.pt").hardlink_to(path)
                     if world_size > 1:
                         dist.barrier()
+                    if final:
+                        break
             epoch += 1
             cursor = 0
 

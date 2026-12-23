@@ -2,7 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
-output=outputs/train_gated_libero40_20hz_s100k_b32
+output=outputs/v3_full_s100k_b32
 resume=()
 if [[ -f "$output/last.pt" ]]; then resume=(--resume "$output/last.pt"); fi
 

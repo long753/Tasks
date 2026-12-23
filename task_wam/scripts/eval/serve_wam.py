@@ -11,8 +11,8 @@ import numpy as np
 import torch
 from websockets.sync.server import serve
 
-from task_wam.cadence import CONTROL_HZ, controls_per_action
-from task_wam.policy import ObservationHistory, WAMPolicy, control_actions
+from task_wam.data import CONTROL_HZ, denormalize_actions
+from task_wam.policy import ObservationHistory, WAMPolicy
 
 
 def _unpack(value):
@@ -27,9 +27,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--replan-steps", type=int, help="20 Hz commands per request (default: history stride or one model action)"
-    )
+    parser.add_argument("--replan-steps", type=int, help="20 Hz commands per request (default: history stride or 1)")
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--latency-seconds", type=float, default=0.0, help="Fixed sync_hold delay per replan")
     timing.add_argument("--timing-file", type=Path, help="Per-connection timing supplied by eval_dynamic.py")
@@ -40,7 +38,7 @@ def main():
     policy = WAMPolicy.from_checkpoint(args.checkpoint, torch.device(args.device))
     model = policy.model
     if args.replan_steps is None:
-        args.replan_steps = model.history_stride if model.history_length > 1 else controls_per_action(model.action_hz)
+        args.replan_steps = model.history_stride if model.history_length > 1 else 1
     try:
         policy.history_interval(args.replan_steps)
     except ValueError as exc:
@@ -69,15 +67,10 @@ def main():
             views = np.stack((obs["observation/image"], obs["observation/wrist_image"]))
             pixels = torch.from_numpy(views).permute(0, 3, 1, 2).unsqueeze(0)
             state = torch.tensor(obs["observation/state"], dtype=torch.float32, device=policy.device)[None]
-            _, current, proprio = history.observe(pixels, state, request * interval)
+            current, proprio = history.observe(pixels, state, request * interval)
             text = encode_task(obs["prompt"])
-            world_context = goal = None
-            if model.world is not None:
-                world_context = model.world.condition(current, proprio, text)
-                goal = model.sample_future(world_context, args.steps)
-            context = model.action_context(current, proprio, text, goal, world_context)
-            chunk = model.action.sample(context, args.steps)
-            actions = control_actions(chunk[0], policy.stats, model.action_hz).clamp_(-1, 1)
+            chunk = policy.sample_actions(current, proprio, text, args.steps)
+            actions = denormalize_actions(chunk[0], policy.stats).clamp_(-1, 1)
             ws.send(msgpack.packb({"actions": actions.tolist()}))
 
     with serve(handle, "127.0.0.1", args.port, compression=None) as server:

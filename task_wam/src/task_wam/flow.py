@@ -1,14 +1,15 @@
-"""Conditional diffusion transformer and rectified flow matching."""
+"""Rectified flow matching primitives, gated temporal history, and flow transformer blocks."""
 
-import math
 from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .encoders import GRID_SIZE
 
-def _euler(field: Callable[[Tensor, Tensor, Tensor], Tensor], x: Tensor, context: Tensor, steps: int) -> Tensor:
+
+def euler_sample(field: Callable[[Tensor, Tensor, Tensor], Tensor], x: Tensor, context: Tensor, steps: int) -> Tensor:
     if steps < 1:
         raise ValueError("Euler steps must be positive")
     dt = 1 / steps
@@ -24,62 +25,68 @@ def masked_mse(prediction: Tensor, target: Tensor, valid: Tensor) -> Tensor:
     return (error.masked_fill(~valid, 0).sum(dim=1) / valid.sum(dim=1)).mean()
 
 
-class _DiTBlock(nn.Module):
+class GatedHistory(nn.Module):
+    """当前帧只查询同一路历史，零门控初始化保留当前特征。"""
+
+    def __init__(self, dim: int, tokens: int):
+        super().__init__()
+        self.position = nn.Parameter(torch.randn(tokens, dim) * 0.02)
+        self.time = nn.Linear(1, dim, bias=False)
+        self.norm = nn.LayerNorm(dim)
+        self.attention = nn.MultiheadAttention(dim, 4, batch_first=True)
+        self.gate = nn.Parameter(torch.zeros(()))
+
+    def forward(self, frames: Tensor, times: Tensor, valid: Tensor) -> Tensor:
+        current = frames[:, -1]
+        position = self.position.to(frames.dtype)
+        query = self.norm(current + position)
+        history = frames[:, :-1] + position + self.time(times[:, :-1, None]).unsqueeze(2)
+        memory = self.norm(history).flatten(1, 2)
+        padding = (~valid[:, :-1]).repeat_interleave(current.size(1), dim=1)
+        # 首帧没有历史：避免全遮蔽的 softmax，并严格跳过残差。
+        empty = padding.all(dim=1)
+        padding[:, 0] &= ~empty
+        delta = self.attention(query, memory, memory, key_padding_mask=padding, need_weights=False)[0]
+        return current + self.gate.tanh() * delta.masked_fill(empty[:, None, None], 0)
+
+
+class ModalityHistory(nn.Module):
+    def __init__(self, vision_dim: int, width: int):
+        super().__init__()
+        self.main = GatedHistory(vision_dim, GRID_SIZE**2)
+        self.wrist = GatedHistory(vision_dim, GRID_SIZE**2)
+        self.state = GatedHistory(width, 1)
+
+    def forward(self, images: Tensor, proprio: Tensor, times: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
+        main = self.main(images[:, :, 0], times, valid)
+        wrist = self.wrist(images[:, :, 1], times, valid)
+        state = self.state(proprio.unsqueeze(2), times, valid)
+        return torch.stack((main, wrist), dim=1), state.squeeze(1)
+
+
+class FlowBlock(nn.Module):
     def __init__(self, width: int):
         super().__init__()
         self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(width, 6 * width))
         self.self_norm = nn.LayerNorm(width, elementwise_affine=False)
+        self.self_qkv = nn.Linear(width, 3 * width)
+        self.self_out = nn.Linear(width, width)
         self.cross_norm = nn.LayerNorm(width, elementwise_affine=False)
+        self.cross_q = nn.Linear(width, width)
+        self.cross_kv = nn.Linear(width, 2 * width)
+        self.cross_out = nn.Linear(width, width)
         self.mlp_norm = nn.LayerNorm(width, elementwise_affine=False)
-        self.self_attn = nn.MultiheadAttention(width, 4, batch_first=True)
-        self.cross_attn = nn.MultiheadAttention(width, 4, batch_first=True)
         self.mlp = nn.Sequential(nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
 
-    def forward(self, x: Tensor, time: Tensor, context: Tensor, padding: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor, time: Tensor, context: Tensor, allowed: Tensor) -> Tensor:
         shift_s, scale_s, shift_c, scale_c, shift_m, scale_m = self.modulation(time).unsqueeze(1).chunk(6, dim=-1)
-        q = self.self_norm(x) * (1 + scale_s) + shift_s
-        x = x + self.self_attn(q, q, q, key_padding_mask=padding, need_weights=False)[0]
-        q = self.cross_norm(x) * (1 + scale_c) + shift_c
-        x = x + self.cross_attn(q, context, context, need_weights=False)[0]
+        z = self.self_norm(x) * (1 + scale_s) + shift_s
+        q, k, v = self.self_qkv(z).unflatten(-1, (3, 4, -1)).permute(2, 0, 3, 1, 4).unbind(0)
+        z = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed)
+        x = x + self.self_out(z.transpose(1, 2).flatten(2))
+
+        q = self.cross_q(self.cross_norm(x) * (1 + scale_c) + shift_c).unflatten(-1, (4, -1)).transpose(1, 2)
+        k, v = self.cross_kv(context).unflatten(-1, (2, 4, -1)).permute(2, 0, 3, 1, 4).unbind(0)
+        z = F.scaled_dot_product_attention(q, k, v)
+        x = x + self.cross_out(z.transpose(1, 2).flatten(2))
         return x + self.mlp(self.mlp_norm(x) * (1 + scale_m) + shift_m)
-
-
-class ConditionalFlow(nn.Module):
-    frequencies: Tensor
-
-    def __init__(self, tokens: int, channels: int, width: int, depth: int):
-        super().__init__()
-        if width < 4 or width % 4:
-            raise ValueError("Flow width must be a positive multiple of four")
-        if depth < 1:
-            raise ValueError("Flow depth must be positive")
-        self.tokens = tokens
-        self.channels = channels
-        self.position = nn.Parameter(torch.randn(tokens, width) * 0.02)
-        self.register_buffer("frequencies", torch.exp(torch.linspace(0, math.log(1000), width // 2)), persistent=False)
-        self.time_embedding = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width))
-        self.input = nn.Linear(channels, width)
-        self.blocks = nn.ModuleList(_DiTBlock(width) for _ in range(depth))
-        self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, channels))
-
-    def forward(self, x: Tensor, time: Tensor, context: Tensor, padding: Tensor | None = None) -> Tensor:
-        phase = time[:, None] * self.frequencies
-        time_embedding = self.time_embedding(torch.cat((phase.sin(), phase.cos()), dim=-1))
-        x = self.input(x)
-        x = x + self.position.to(x.dtype)
-        for block in self.blocks:
-            x = block(x, time_embedding, context, padding)
-        return self.output(x)
-
-    def loss(self, target: Tensor, context: Tensor, valid: Tensor | None = None) -> Tensor:
-        target = target.float()
-        noise = torch.randn_like(target)
-        time = torch.rand(target.size(0), device=target.device, dtype=target.dtype)
-        x = torch.lerp(noise, target, time[:, None, None])
-        if valid is None:
-            return F.mse_loss(self(x, time, context).float(), target - noise)
-        return masked_mse(self(x, time, context, ~valid), target - noise, valid)
-
-    def sample(self, context: Tensor, steps: int) -> Tensor:
-        noise = torch.randn(context.size(0), self.tokens, self.channels, device=context.device, dtype=torch.float32)
-        return _euler(self, noise, context, steps)

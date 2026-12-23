@@ -18,9 +18,8 @@ from pathlib import Path
 from statistics import mean
 
 import yaml
+from progress import EvalProgress
 from tqdm import tqdm
-
-from task_wam.progress import EvalProgress
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "benchmark/LIBERO-Dynamic"
@@ -104,7 +103,7 @@ def speed_configs(directory, levels, speed):
 def policy_server(args, work):
     cmd = [
         sys.executable,
-        "src/serve_wam.py",
+        str(ROOT / "scripts/eval/serve_wam.py"),
         "--checkpoint",
         str(args.checkpoint),
         "--device",

@@ -11,9 +11,8 @@ from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from task_wam.data import _layout, _load_episodes, _task_names, _window_observations
-from task_wam.policy import normalize_actions
-from task_wam.representation import GRID_SIZE, Representations
+from task_wam.data import dataset_layout, load_episodes, normalize_actions, task_names, window_observations
+from task_wam.encoders import Representations
 
 LAGS = (1, 2, 4, 8, 16, 32)
 VIEWS = ("main", "wrist", "both")
@@ -36,9 +35,9 @@ class _Frames(Dataset):
         self.states = torch.stack([e.state[t] for _, e, t in self.samples])
         self.actions = torch.stack([e.actions[t : t + horizon] for _, e, t in self.samples])
         if temporal:
-            self.motion = torch.stack([
-                (e.state[self._indices(e, t)[1:], :3] - e.state[t, :3]).norm(dim=-1) for _, e, t in self.samples
-            ])
+            self.motion = torch.stack(
+                [(e.state[self._indices(e, t)[1:], :3] - e.state[t, :3]).norm(dim=-1) for _, e, t in self.samples]
+            )
 
     def __len__(self):
         return len(self.samples)
@@ -52,40 +51,27 @@ class _Frames(Dataset):
     def __getitem__(self, index):
         _, e, t = self.samples[index]
         if not self.temporal:
-            return _window_observations(e, t, None)["images"].unsqueeze(0)
+            return window_observations(e, t, None)["images"].unsqueeze(0)
         indices = self._indices(e, t)
         offsets = tuple(sorted(j - t for j in indices))
-        frames = _window_observations(e, t, None, offsets)["images"]
+        frames = window_observations(e, t, None, offsets)["images"]
         return frames if offsets[0] == 0 else frames.flip(0)
 
 
 def _extract(encoder, loaders, device, label):
-    # 投影是函数式矩阵乘法。Hook 只读 DINO 输出；投影后直接用模型实际返回值。
-    pooled = []
-
-    def capture(_module, _inputs, kwargs, output):
-        h, w = kwargs["pixel_values"].shape[-2:]
-        ph, pw = encoder.patch_size
-        grid = h // ph, w // pw
-        tokens = output.last_hidden_state[:, -(grid[0] * grid[1]) :]
-        patches = F.adaptive_avg_pool2d(tokens.float().transpose(1, 2).unflatten(-1, grid), GRID_SIZE)
-        pooled.append(patches.flatten(2).transpose(1, 2))
-
     features, similarities = {}, {}
-    with encoder.vision.register_forward_hook(capture, with_kwargs=True):
-        for loader in loaders:
-            for pixels in tqdm(loader, desc=label, mininterval=5):
-                pixels = pixels.to(device, non_blocking=True)
-                with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-                    post = encoder.images(pixels)
-                # 两侧都做逐 token 归一化，避免把 token 范数变化误认为投影损失。
-                pre = F.normalize(pooled.pop(), dim=-1).unflatten(0, pixels.shape[:3])
-                for stage, tokens in (("pre", pre), ("post", post)):
-                    x = F.normalize(tokens.flatten(3), dim=-1)
-                    features.setdefault(stage, []).append(x[:, 0].cpu())
-                    if x.size(1) > 1:
-                        sim = (x[:, :1] * x[:, 1:]).sum(-1)
-                        similarities.setdefault(stage, []).append(sim.cpu())
+    for loader in loaders:
+        for pixels in tqdm(loader, desc=label, mininterval=5):
+            pixels = pixels.to(device, non_blocking=True)
+            with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+                pre, post = encoder.image_features(pixels)
+            # 两侧都做逐 token 归一化，避免把 token 范数变化误认为投影损失。
+            for stage, tokens in (("pre", F.normalize(pre, dim=-1)), ("post", post)):
+                x = F.normalize(tokens.flatten(3), dim=-1)
+                features.setdefault(stage, []).append(x[:, 0].cpu())
+                if x.size(1) > 1:
+                    sim = (x[:, :1] * x[:, 1:]).sum(-1)
+                    similarities.setdefault(stage, []).append(sim.cpu())
     return {stage: (torch.cat(parts), torch.cat(similarities[stage])) for stage, parts in features.items()}
 
 
@@ -122,6 +108,7 @@ def _probe(gram, cross, train, target, permutation):
 
 def _temporal(sim, motion, random_sim):
     scores = {f"cos_{lag}": float(values.mean()) for lag, values in zip(LAGS, sim.T, strict=True)}
+
     # 平均秩处理并列值；各间隔单独计算，区分单纯时间跨度效应和运动相关性。
     def rho(x, y):
         a = pd.Series(x.flatten().numpy()).rank()
@@ -168,10 +155,10 @@ def _examples(folder, label, train, val, neighbors):
             for col, index in enumerate([q, *indices[q].tolist()]):
                 tid, episode, t = (train if col else val).samples[index]
                 x, y = col * 160, row * 348
-                draw.text((x + 2, y), f'{scope if not col else f"Top {col}"} | task {tid}', fill="black")
+                draw.text((x + 2, y), f"{scope if not col else f'Top {col}'} | task {tid}", fill="black")
                 kind = "train" if col else "query"
                 draw.text((x + 2, y + 13), f"{kind} {episode.index}:{t}", fill="black")
-                views = _window_observations(episode, t, None)["images"]
+                views = window_observations(episode, t, None)["images"]
                 for j, view in enumerate(views):
                     tile = Image.fromarray(view.permute(1, 2, 0).numpy()).resize((160, 160))
                     image.paste(tile, (x, y + 28 + 160 * j))
@@ -258,8 +245,8 @@ def main():
     first = _load(args.checkpoint[0])
     root = Path(first["run_config"]["dataset"])
     config = first["model_config"]
-    info, rows = _layout(root, video=True)
-    tasks = _load_episodes(root, info, rows, _task_names(root), None, action_hz=config["action_hz"])
+    info, rows = dataset_layout(root, video=True)
+    tasks = load_episodes(root, info, rows, task_names(root), None)
     split = first["split"]
     if set(split["train"]) & set(split["val"]):
         parser.error("Overlapping train and validation episodes")
@@ -276,7 +263,7 @@ def main():
         )
     train, val = datasets
     (args.output / "retrieval_examples").mkdir(exist_ok=True, parents=True)
-    encoder = Representations(**first["encoders"]).to(args.device).eval()
+    encoder = Representations.from_checkpoint({"encoders": first["encoders"]}).to(args.device).eval()
     results = []
     for path in (None, *args.checkpoint):
         label = "DINOv3"

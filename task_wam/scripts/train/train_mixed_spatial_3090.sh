@@ -2,8 +2,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
-static=outputs/train_gated_spatial_20hz_s20k_ft10k_b32/static/last.pt
-mixed=outputs/train_gated_spatial_20hz_s20k_mix3k_b32/mixed
+static=outputs/v3_spatial_s30k_ft10k_b32/static/last.pt
+mixed=outputs/v3_spatial_s30k_mix3k_b32/mixed
 if [[ -f "$mixed/last.pt" ]]; then
     source_args=(--resume "$mixed/last.pt")
 else
