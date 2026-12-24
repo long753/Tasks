@@ -43,7 +43,7 @@ class WAMPolicy:
         return cls(model, encoders, checkpoint["stats"], device)
 
     @torch.inference_mode()
-    def encode_task(self, task: str) -> Tensor:
+    def encode_task(self, task: str) -> tuple[Tensor, Tensor]:
         return self.encoders.text([task])
 
     @torch.inference_mode()
@@ -51,12 +51,12 @@ class WAMPolicy:
         self,
         current: Tensor,
         proprio: Tensor,
-        text: Tensor,
+        text: tuple[Tensor, Tensor],
         steps: int,
         *,
         generator: torch.Generator | None = None,
     ) -> Tensor:
-        context = self.model.condition(current, proprio, text)
+        context = self.model.condition(current, proprio, *text)
         return self.model.sample_actions(context, steps, generator)
 
     def history_interval(self, replan_steps: int) -> int:

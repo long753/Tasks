@@ -6,10 +6,10 @@ import torch
 from torch import Tensor, nn
 
 from .encoders import GRID_SIZE, Representations
-from .flow import FlowBlock, ModalityHistory, euler_sample
+from .flow import Context, FlowBlock, ModalityHistory, euler_sample
 
 _PATCHES = GRID_SIZE**2
-_CONTEXT = 2 * _PATCHES + 2
+_OBSERVATION = 2 * _PATCHES + 1  # Dual-view patches plus one proprio token; text tokens follow.
 
 
 def future_targets(encoders: Representations, pixels: Tensor) -> Tensor:
@@ -32,6 +32,7 @@ class GenerationExpert(nn.Module):
         wrist_horizon: int = 4,
         history_length: int = 5,
         history_stride: int = 2,
+        fusion_depth: int = 2,
     ):
         super().__init__()
         if width < 4 or width % 4:
@@ -46,13 +47,17 @@ class GenerationExpert(nn.Module):
         self.temporal = ModalityHistory(vision_dim, width) if history_length > 1 else None
         self.image_input = nn.Linear(vision_dim, width)
         self.text_input = nn.Linear(text_dim, width)
-        self.context_position = nn.Parameter(torch.randn(_CONTEXT, width) * 0.02)
-        self.fusion = nn.TransformerEncoderLayer(
-            width, 4, 4 * width, dropout=0.0, activation="gelu", batch_first=True, norm_first=True
+        self.context_position = nn.Parameter(torch.randn(_OBSERVATION, width) * 0.02)
+        self.fusion = nn.ModuleList(
+            nn.TransformerEncoderLayer(
+                width, 4, 4 * width, dropout=0.0, activation="gelu", batch_first=True, norm_first=True
+            )
+            for _ in range(fusion_depth)
         )
-        for layer in (self.fusion.self_attn.out_proj, self.fusion.linear2):
-            nn.init.zeros_(layer.weight)
-            nn.init.zeros_(layer.bias)
+        for block in self.fusion:
+            for layer in (block.self_attn.out_proj, block.linear2):
+                nn.init.zeros_(layer.weight)
+                nn.init.zeros_(layer.bias)
         self.norm = nn.LayerNorm(width)
         self.action_input = nn.Linear(7, width)
         self.future_input = nn.Linear(vision_dim, width)
@@ -78,14 +83,22 @@ class GenerationExpert(nn.Module):
             raise ValueError("Temporal observation requires relative timestamps and a validity mask")
         return self.temporal(images, proprio, times, valid)
 
-    def condition(self, images: Tensor, proprio: Tensor, text: Tensor) -> Tensor:
-        visual = self.image_input(images.flatten(1, 2))
-        state_text = torch.stack((proprio, self.text_input(text)), dim=1)
-        x = torch.cat((visual, state_text), dim=1)
-        return self.norm(self.fusion(x + self.context_position))
+    def condition(
+        self, images: Tensor, proprio: Tensor, text: Tensor, text_valid: Tensor, proprio_valid: Tensor | None = None
+    ) -> Context:
+        """Fuse dual-view patches, proprio and instruction tokens; masked tokens are hidden from every query."""
+        observation = torch.cat((self.image_input(images.flatten(1, 2)), proprio[:, None]), dim=1)
+        x = torch.cat((observation + self.context_position, self.text_input(text)), dim=1)
+        visible = text_valid.new_ones(len(x), _OBSERVATION)
+        if proprio_valid is not None:
+            visible[:, -1] = proprio_valid
+        visible = torch.cat((visible, text_valid), dim=1)
+        for layer in self.fusion:
+            x = layer(x, src_key_padding_mask=~visible)
+        return self.norm(x), visible
 
     def _generate(
-        self, actions: Tensor, time: Tensor, context: Tensor, future: Tensor | None = None, valid: Tensor | None = None
+        self, actions: Tensor, time: Tensor, context: Context, future: Tensor | None = None, valid: Tensor | None = None
     ) -> Tensor:
         x = self.action_input(actions)
         if future is not None:
@@ -100,11 +113,11 @@ class GenerationExpert(nn.Module):
             x = block(x, embedding, context, allowed)
         return x
 
-    def forward(self, actions: Tensor, time: Tensor, context: Tensor) -> Tensor:
+    def forward(self, actions: Tensor, time: Tensor, context: Context) -> Tensor:
         return self.action_head(self._generate(actions, time, context))
 
     def loss_sums(
-        self, context: Tensor, actions: Tensor, future: Tensor, action_valid: Tensor, future_valid: Tensor
+        self, context: Context, actions: Tensor, future: Tensor, action_valid: Tensor, future_valid: Tensor
     ) -> tuple[Tensor, Tensor]:
         # 同一生成时间，三个模态分别采样独立噪声。返回有效 token 的和与计数，便于跨卡归一化。
         actions, future = actions.float(), future.detach().float()
@@ -128,6 +141,7 @@ class GenerationExpert(nn.Module):
         return sums, counts
 
     @torch.no_grad()
-    def sample_actions(self, context: Tensor, steps: int, generator: torch.Generator | None = None) -> Tensor:
-        noise = torch.randn(context.size(0), self.horizon, 7, device=context.device, generator=generator)
+    def sample_actions(self, context: Context, steps: int, generator: torch.Generator | None = None) -> Tensor:
+        features = context[0]
+        noise = torch.randn(features.size(0), self.horizon, 7, device=features.device, generator=generator)
         return euler_sample(self, noise, context, steps)

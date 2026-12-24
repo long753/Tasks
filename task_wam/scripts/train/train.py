@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from contextlib import nullcontext
 from itertools import islice
@@ -46,7 +47,7 @@ def parse_args():
     saving.add_argument("--save-final-only", action="store_true", help="Write last.pt only at the end of training")
     parser.add_argument("--stop-at", type=int, help="Save and finish at this Unix timestamp, even before --steps")
     parser.add_argument("--val-batch-size", type=int, help="Single-process validation batch (default: global batch)")
-    for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps"):
+    for name in ("steps", "batch-size", "workers", "val-batches", "ode-steps", "warmup-steps"):
         parser.add_argument(f"--{name}", type=int)
     for name in ("lr", "temporal-lr", "vision-lr", "ema-momentum"):
         parser.add_argument(f"--{name}", type=float)
@@ -62,6 +63,7 @@ def parse_args():
         "workers",
         "val_batches",
         "ode_steps",
+        "warmup_steps",
         "lr",
         "temporal_lr",
         "vision_lr",
@@ -138,36 +140,66 @@ def batches(dataset, options, device, seed, *, cursor=0, rank=0, world_size=1):
     ), count
 
 
-def encode(batch, model, encoders, stats, device):
-    images = encoders.images(batch["images"].to(device, non_blocking=True))
+def shift_main_view(images, future, pad):
+    """Translate the main camera by up to ±pad px, identically across one sample's history and future frames."""
+    images, future = images.clone(), future.clone()
+    height, width = images.shape[-2:]
+    for i, (dy, dx) in enumerate(torch.randint(0, 2 * pad + 1, (len(images), 2)).tolist()):
+        for frames in (images[i, ..., 0, :, :, :], future[i, :, 0]):
+            padded = F.pad(frames.float(), (pad,) * 4, mode="replicate")
+            frames.copy_(padded[..., dy : dy + height, dx : dx + width])
+    return images, future
+
+
+def lr_scale(step, options):
+    """Linear warmup, then cosine decay to min_lr_ratio at the final step."""
+    warmup, floor = options["warmup_steps"], options["min_lr_ratio"]
+    if step < warmup:
+        return (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / max(1, options["steps"] - warmup))
+    return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * progress))
+
+
+def encode(batch, model, encoders, stats, device, augment=None):
+    pixels = batch["images"].to(device, non_blocking=True)
+    future_pixels = batch["future_images"].to(device, non_blocking=True)
+    if augment and augment["main_shift"]:
+        pixels, future_pixels = shift_main_view(pixels, future_pixels, augment["main_shift"])
+    images = encoders.images(pixels)
     times = valid = None
     if "times" in batch:
         times = batch["times"].to(device, non_blocking=True)
         valid = batch["valid"].to(device, non_blocking=True)
     state = normalize_state(batch["state"].to(device, non_blocking=True), stats)
+    proprio_valid = None
+    if augment:
+        # 微噪声与整个本体 token 的随机遮盖，迫使策略依赖视觉闭环而非背诵坐标轨迹。
+        state = state + augment["proprio_noise"] * torch.randn_like(state)
+        proprio_valid = torch.rand(len(state), device=device) >= augment["proprio_dropout"]
     text = encoders.text(batch["task"])
     actions = normalize_actions(batch["actions"].to(device, non_blocking=True), stats)
-    future = future_targets(encoders, batch["future_images"].to(device, non_blocking=True))
+    future = future_targets(encoders, future_pixels)
     action_valid = batch["action_valid"].to(device, non_blocking=True)
     future_valid = batch["future_valid"].to(device, non_blocking=True)
     current, proprio = model.observe(images, state, times, valid)
-    context = model.condition(current, proprio, text)
+    context = model.condition(current, proprio, *text, proprio_valid)
     return context, actions, future, action_valid, future_valid, images[:, -1] if times is not None else images
 
 
 class _TrainingStep(torch.nn.Module):
     """让 DDP 在同一次 forward 中跟踪在线视觉编码器与 WAM 的梯度。"""
 
-    def __init__(self, model, encoders, stats, device):
+    def __init__(self, model, encoders, stats, device, augment):
         super().__init__()
         self.model = model
         self.encoders = encoders
         self.stats = stats
         self.device = device
+        self.augment = augment
 
     def forward(self, batch):
         context, actions, future, action_valid, future_valid, _ = encode(
-            batch, self.model, self.encoders, self.stats, self.device
+            batch, self.model, self.encoders, self.stats, self.device, self.augment
         )
         sums, counts = self.model.loss_sums(context, actions, future, action_valid, future_valid)
         # 有效标签数量因轨迹末尾而异。DDP 会平均梯度，故按全局有效数折算每卡损失。
@@ -285,6 +317,9 @@ def main():
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size == 1:
         return _train(args, config, device, 0, 1)
+    if config["training"]["workers"]:
+        # 按共享内存名称传递轨迹张量，避免全任务数据集超过 forkserver 的单次文件描述符上限。
+        torch.multiprocessing.set_sharing_strategy("file_system")
     if device.type == "cuda":
         device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
         torch.cuda.set_device(device)
@@ -382,8 +417,10 @@ def _train(args, config, device, rank, world_size):
         encoders.vision.requires_grad_(True)
         groups.append({"params": list(encoders.vision.parameters()), "lr": options["vision_lr"]})
     optimizer = torch.optim.AdamW(groups)
+    base_lrs = [group["lr"] for group in optimizer.param_groups]
     device_stats = {key: value.to(device) for key, value in stats.items()}
-    training_step = _TrainingStep(model, encoders, device_stats, device)
+    augment = {name: options[name] for name in ("main_shift", "proprio_noise", "proprio_dropout")}
+    training_step = _TrainingStep(model, encoders, device_stats, device, augment)
     if world_size > 1:
         training_step = DistributedDataParallel(
             training_step,
@@ -459,6 +496,9 @@ def _train(args, config, device, rank, world_size):
                     losses = training_step(batch)
                     total = torch.dot(weights, losses)
                 total.backward()
+                scale = lr_scale(step, options)
+                for group, base in zip(optimizer.param_groups, base_lrs, strict=True):
+                    group["lr"] = base * scale
                 optimizer.step()
                 if tune_vision:
                     encoders.update_target(options["ema_momentum"])
@@ -474,7 +514,7 @@ def _train(args, config, device, rank, world_size):
                     if primary:
                         averages = values / world_size
                         metrics = dict(zip(BRANCHES, averages.tolist(), strict=True))
-                        log(step, "train", loss=weights.dot(averages).item(), **metrics)
+                        log(step, "train", loss=weights.dot(averages).item(), lr=base_lrs[0] * scale, **metrics)
 
                 if validate_now and primary:
                     scores = validate(

@@ -154,7 +154,7 @@ def rollout_policy(
     policy: WAMPolicy,
     processor: "LiberoProcessorStep",
     env: "LiberoEnv",
-    text: torch.Tensor,
+    text: tuple[torch.Tensor, torch.Tensor],
     *,
     episode: int,
     seed: int,

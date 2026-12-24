@@ -47,9 +47,9 @@ libero 任务说明：
 测试指令：
 ```bash
 uv run --locked scripts/eval/eval.py \
-  --checkpoint outputs/v3_spatial_b32/last.pt \
+  --checkpoint outputs/v4_spatial_b32/step_6000.pt \
   --suite libero_spatial --episodes 5 \
-  --video-dir outputs/v3_spatial_b32/eval_10k
+  --video-dir outputs/v4_spatial_b32/eval_6k
 ```
 
 libero-dynamic 测试：

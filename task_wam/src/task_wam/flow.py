@@ -8,8 +8,11 @@ from torch import Tensor, nn
 
 from .encoders import GRID_SIZE
 
+# Fused condition tokens [B, N, W] and their visibility mask [B, N].
+Context = tuple[Tensor, Tensor]
 
-def euler_sample(field: Callable[[Tensor, Tensor, Tensor], Tensor], x: Tensor, context: Tensor, steps: int) -> Tensor:
+
+def euler_sample(field: Callable[[Tensor, Tensor, Context], Tensor], x: Tensor, context: Context, steps: int) -> Tensor:
     if steps < 1:
         raise ValueError("Euler steps must be positive")
     dt = 1 / steps
@@ -78,7 +81,8 @@ class FlowBlock(nn.Module):
         self.mlp_norm = nn.LayerNorm(width, elementwise_affine=False)
         self.mlp = nn.Sequential(nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
 
-    def forward(self, x: Tensor, time: Tensor, context: Tensor, allowed: Tensor) -> Tensor:
+    def forward(self, x: Tensor, time: Tensor, context: Context, allowed: Tensor) -> Tensor:
+        memory, visible = context
         shift_s, scale_s, shift_c, scale_c, shift_m, scale_m = self.modulation(time).unsqueeze(1).chunk(6, dim=-1)
         z = self.self_norm(x) * (1 + scale_s) + shift_s
         q, k, v = self.self_qkv(z).unflatten(-1, (3, 4, -1)).permute(2, 0, 3, 1, 4).unbind(0)
@@ -86,7 +90,7 @@ class FlowBlock(nn.Module):
         x = x + self.self_out(z.transpose(1, 2).flatten(2))
 
         q = self.cross_q(self.cross_norm(x) * (1 + scale_c) + shift_c).unflatten(-1, (4, -1)).transpose(1, 2)
-        k, v = self.cross_kv(context).unflatten(-1, (2, 4, -1)).permute(2, 0, 3, 1, 4).unbind(0)
-        z = F.scaled_dot_product_attention(q, k, v)
+        k, v = self.cross_kv(memory).unflatten(-1, (2, 4, -1)).permute(2, 0, 3, 1, 4).unbind(0)
+        z = F.scaled_dot_product_attention(q, k, v, attn_mask=visible[:, None, None, :])
         x = x + self.cross_out(z.transpose(1, 2).flatten(2))
         return x + self.mlp(self.mlp_norm(x) * (1 + scale_m) + shift_m)

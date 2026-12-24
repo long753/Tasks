@@ -15,7 +15,9 @@ model:
 training:
   output: outputs/v3_wam
   device: cuda
-  steps: 20000
+  steps: 12000
+  warmup_steps: 500
+  min_lr_ratio: 0.1  # 余弦衰减终点，作用于所有参数组
   batch_size: 16
   workers: 4
   lr: 0.0001
@@ -25,6 +27,9 @@ training:
   action_weight: 1.0
   main_weight: 0.15
   wrist_weight: 0.15
+  main_shift: 8  # 仅主视角随机平移 ±px，腕部视角保持对齐
+  proprio_noise: 0.02  # 归一化本体状态的高斯噪声
+  proprio_dropout: 0.2  # 整个本体 token 的遮盖概率
   log_every: 50
   val_every: 500
   val_batches: 8

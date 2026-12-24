@@ -1,5 +1,15 @@
 # 变更记录
 
+## V4 泛化增强（旧 V3 检查点不再兼容）
+
+- 语言条件改为 MiniLM 逐词 token 序列（带 padding 掩码），与视觉、本体 token 经 2 层融合后由动作流交叉注意力按掩码读取，避免 "on"/"next to" 等介词在均值池化中被淹没。
+- 视觉网格由 4×4 改为 7×7（DINOv3 14×14 patch 精确 2×2 池化），每视角 49 个 token。
+- 训练增强：主视角随机平移 ±8 px（历史帧与未来目标一致，腕部视角不变）；归一化本体状态加 σ=0.02 噪声，并以 0.2 概率遮盖整个本体 token。
+- 学习率 500 步线性预热后余弦衰减至 0.1 倍（作用于全部参数组），默认训练 12000 步。
+- `bash scripts/train/train_v4_spatial_b32_3090.sh` 使用 GPU 6、7 各 16 条（全局 batch 32）训练 Spatial 12000 步，保留 6000 步与最终检查点，支持续训。
+- 修复多卡联合训练 LIBERO 全部 40 个任务时，数据加载进程因 `too many fds` 无法启动的问题。
+- `bash scripts/eval/eval_full_libero.sh` 批量评测 V4 全任务 50k 至 10k 检查点，跳过已完成的套件；加 `--dry-run` 可预览待评测清单。
+
 ## `src` 模块精简与 V3 单一架构整理
 
 - 移除历史兼容包袱（V1/V2 旧版 `WAM`、10Hz `cadence` 动作合并拆分、`joint_views` 联合补丁编码），`src/task_wam/` 收敛为 5 个顶层模块：`encoders.py`、`flow.py`、`model.py`、`data.py`、`policy.py`（总代码量减半至 ~680 行），公开数据读取与归一化接口。

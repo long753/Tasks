@@ -93,7 +93,7 @@ def _summarize(features, losses):
     return scores
 
 
-def _measure(model, encoders, stats, batch, text, args):
+def _measure(model, encoders, stats, batch, args):
     device = args.device
     pixels = batch["images"].to(device, non_blocking=True)
     raw = encoders.images(pixels)
@@ -101,8 +101,8 @@ def _measure(model, encoders, stats, batch, text, args):
     state = normalize_state(batch["state"].to(device), stats)
     history = [batch[k].to(device) for k in ("times", "valid") if k in batch]
     images, proprio = model.observe(raw, state, *history)
-    context = model.condition(images, proprio, text)
-    fusion = context[:, : 2 * GRID_SIZE**2].unflatten(1, (2, GRID_SIZE**2))
+    context = model.condition(images, proprio, *encoders.text(batch["task"]))
+    fusion = context[0][:, : 2 * GRID_SIZE**2].unflatten(1, (2, GRID_SIZE**2))
     features = {"encoder": current, "temporal": images, "fusion": fusion}
     actions = normalize_actions(batch["actions"].to(device), stats)
 
@@ -110,7 +110,7 @@ def _measure(model, encoders, stats, batch, text, args):
         return x.repeat_interleave(args.draws, dim=0) if args.draws > 1 else x
 
     target = repeat(future_targets(encoders, batch["future_images"].to(device)))
-    context, actions = repeat(context), repeat(actions)
+    context, actions = tuple(map(repeat, context)), repeat(actions)
     sums, counts = model.loss_sums(
         context,
         actions,
@@ -134,8 +134,6 @@ def _evaluate(checkpoint, loader, windows, reference, args):
     stats = {k: v.to(device) for k, v in checkpoint["stats"].items()}
     results = []
     batches = iter(loader)
-    tasks = sorted({e.task for e, _ in windows.windows})
-    texts = dict(zip(tasks, encoders.text(tasks), strict=True))
     with tqdm(total=len(windows), desc=f"step {checkpoint['step']}", unit="window", disable=None) as progress:
         for split in ("train", "val"):
             torch.manual_seed(args.seed)
@@ -147,16 +145,16 @@ def _evaluate(checkpoint, loader, windows, reference, args):
                 features = {}
                 losses = []
                 for batch in islice(batches, (end - start + args.batch_size - 1) // args.batch_size):
-                    text = torch.stack([texts[task] for task in batch["task"]])
+                    size = len(batch["task"])
                     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-                        stages, loss = _measure(model, encoders, stats, batch, text, args)
+                        stages, loss = _measure(model, encoders, stats, batch, args)
                         if reference is not None:
                             pixels = batch["images"][:, -1] if "times" in batch else batch["images"]
                             stages["pretrained"] = reference.images(pixels.to(device))
                     for name, values in stages.items():
                         features.setdefault(name, []).append(values.float().cpu())
-                    losses.append(loss.float().cpu().expand(len(text), -1))
-                    progress.update(len(text))
+                    losses.append(loss.float().cpu().expand(size, -1))
+                    progress.update(size)
                 values = {name: torch.cat(parts) for name, parts in features.items()}
                 for name, x in values.items():
                     split_features.setdefault(name, []).append(x)

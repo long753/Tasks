@@ -13,7 +13,7 @@ from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
 
-GRID_SIZE = 4
+GRID_SIZE = 7  # DINOv3 sees 224 px as 14×14 patches; exact 2×2 pooling keeps cells aligned.
 
 
 class Representations(nn.Module):
@@ -75,7 +75,7 @@ class Representations(nn.Module):
         return super().train(False)
 
     def images(self, pixels: Tensor) -> Tensor:
-        """Encode [B, (K,), 2, 3, H, W] as [B, (K,), 2, 16, D]."""
+        """Encode [B, (K,), 2, 3, H, W] as [B, (K,), 2, GRID_SIZE², D]."""
         return self.image_features(pixels)[1]
 
     @torch.no_grad()
@@ -100,10 +100,9 @@ class Representations(nn.Module):
         return pooled.unflatten(0, pixels.shape[:-3]), patches.unflatten(0, pixels.shape[:-3])
 
     @torch.no_grad()
-    def text(self, tasks: list[str]) -> Tensor:
-        inputs = self.tokenizer(tasks, padding=True, truncation=True, max_length=256, return_tensors="pt")
+    def text(self, tasks: list[str]) -> tuple[Tensor, Tensor]:
+        """Return L2-normalized token features [B, L, D] and their validity mask [B, L]."""
+        inputs = self.tokenizer(tasks, padding=True, truncation=True, max_length=64, return_tensors="pt")
         inputs = inputs.to(self.language.device)
         tokens = self.language(**inputs).last_hidden_state.float()
-        mask = inputs["attention_mask"].unsqueeze(-1)
-        mean = (tokens * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
-        return F.normalize(mean, dim=-1)
+        return F.normalize(tokens, dim=-1), inputs["attention_mask"].bool()
